@@ -73,6 +73,9 @@ interface AionApi {
     @GET("api/v1/risk/policy")
     suspend fun policy(): RiskPolicyResponse
 
+    @GET("api/v1/risk/state")
+    suspend fun riskState(): RiskStateDto
+
     @PUT("api/v1/risk/policy")
     suspend fun updatePolicy(@Body body: JsonObject): RiskPolicyResponse
 

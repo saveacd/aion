@@ -15,9 +15,12 @@ from aion.core.errors import AppError, ErrorCode
 from aion.execution.engine import ExecutionEngine, ExecutionError
 from aion.execution.reconcile import LIVE_ORDER_STATUSES
 from aion.execution.state import TERMINAL_STATES
-from aion.models.account import AccountSnapshot, PositionSnapshot
+from aion.models.account import AccountSnapshot, PositionSnapshot, TradingControlState
 from aion.models.base import utcnow
+from aion.models.market import MarketSnapshot
 from aion.models.trading import Fill, Order, OrderEvent, RiskDecision, TradeIntent
+from aion.risk.service import snapshot_status
+from aion.schemas.market import TickerOut
 from aion.schemas.trading import (
     AccountOut,
     FillOut,
@@ -26,8 +29,10 @@ from aion.schemas.trading import (
     OrderOut,
     PortfolioOut,
     PositionOut,
+    RiskStateOut,
 )
 from aion.services.live_trading import LIVE_MODES, execute_live_entry, resolve_live_client
+from aion.services.market_stream import latest_price, recent_market_events
 
 
 async def place_order(
@@ -249,3 +254,70 @@ async def get_account_state(
     account.open_positions = len(rows)
     account.stale = _is_stale(snapshot.captured_at)
     return PortfolioOut(account=account, positions=rows)
+
+async def get_market_snapshot(db: AsyncSession, settings: Settings, symbol: str) -> TickerOut | None:
+    """Read public market data with explicit price and order book timestamps."""
+    symbol = symbol.strip().upper()
+    row = await db.scalar(
+        select(MarketSnapshot).where(MarketSnapshot.symbol == symbol)
+        .order_by(MarketSnapshot.captured_at.desc()).limit(1)
+    )
+    live = latest_price(symbol)
+    now = utcnow()
+    row_timestamp = (row.source_ts or row.captured_at) if row else None
+    if live and (row_timestamp is None or live["ts"] >= row_timestamp):
+        price, timestamp, change = live["price"], live["ts"], live.get("change_pct")
+    elif row is not None:
+        price, timestamp, change = row.last_price, row.source_ts or row.captured_at, None
+    else:
+        return None
+
+    depth = recent_market_events(symbol).get("depthUpdate")
+    spread = book_timestamp = None
+    if depth:
+        bid = Decimal(str(depth["bids"][0][0]))
+        ask = Decimal(str(depth["asks"][0][0]))
+        spread = (ask - bid) * 20_000 / (ask + bid)
+        book_timestamp = dt.datetime.fromisoformat(depth["captured_at"])
+    age = (now - timestamp).total_seconds()
+    return TickerOut(
+        symbol=symbol,
+        last_price=price,
+        mark_price=row.mark_price if row else None,
+        index_price=row.index_price if row else None,
+        price_change_pct_24h=change,
+        volume_24h=row.volume_24h if row else None,
+        source_ts=timestamp,
+        spread_bps=spread,
+        book_source_ts=book_timestamp,
+        stale=not -1 <= age <= settings.market_stale_seconds,
+    )
+
+async def get_risk_state(
+    db: AsyncSession, settings: Settings, *, user_id: uuid.UUID, mode: TradingMode,
+) -> RiskStateOut:
+    """Return known account-level blocks; order approval is evaluated separately."""
+    snapshot = await snapshot_status(db, mode.value, user_id=user_id)
+    controls = await db.get(TradingControlState, 1)
+    captured_at = snapshot["snapshot_at"]
+    stale = _is_stale(captured_at)
+    reason_codes = []
+    for blocked, reason in (
+        (stale, "ACCOUNT_SNAPSHOT_UNAVAILABLE"),
+        (mode is TradingMode.MAINNET and not settings.mainnet_enabled, "MAINNET_DISABLED"),
+        (not snapshot["exchange_connected"], "EXCHANGE_DISCONNECTED"),
+        (snapshot["reconciliation_blocking"], "RECONCILIATION_BLOCKING"),
+        (controls and controls.emergency_stop, "EMERGENCY_STOP"),
+        (controls and controls.stop_new_trades, "STOP_NEW_TRADES"),
+        (controls and controls.pause_ai, "AI_PAUSED"),
+    ):
+        if blocked:
+            reason_codes.append(reason)
+    return RiskStateOut(
+        mode=mode.value,
+        snapshot_at=captured_at,
+        snapshot_stale=stale,
+        reconciliation_blocking=snapshot["reconciliation_blocking"],
+        exchange_connected=snapshot["exchange_connected"],
+        reason_codes=reason_codes,
+    )

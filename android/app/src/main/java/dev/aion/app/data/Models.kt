@@ -444,6 +444,14 @@ data class IntentsResponse(
 // ---------------------------------------------------------------------------
 
 @Serializable
+data class RiskStateDto(
+    val mode: String,
+    @SerialName("snapshot_at") val snapshotAt: String? = null,
+    @SerialName("snapshot_stale") val snapshotStale: Boolean,
+    @SerialName("reason_codes") val reasonCodes: List<String> = emptyList(),
+)
+
+@Serializable
 data class RiskPolicyDto(
     val id: Int? = null,
     val name: String = "",

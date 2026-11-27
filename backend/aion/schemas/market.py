@@ -55,6 +55,7 @@ class TickerOut(AionModel):
     volume_24h: Qty | None = None
     quote_volume_24h: Qty | None = None
     spread_bps: Price | None = None
+    book_source_ts: dt.datetime | None = None
     source_ts: dt.datetime | None = None
     stale: bool = False
 

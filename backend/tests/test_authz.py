@@ -6,7 +6,7 @@ from decimal import Decimal
 import pytest
 from conftest import TRADER_PASSWORD, TRADER_USERNAME
 
-from aion.models.account import AccountSnapshot, PositionSnapshot
+from aion.models.account import AccountSnapshot, PositionSnapshot, ReconciliationRun, TradingControlState
 from aion.models.base import utcnow
 
 pytestmark = pytest.mark.asyncio(loop_scope="session")
@@ -76,6 +76,31 @@ async def test_system_control_requires_admin(client, trader_user, login):
     )
     assert response.status_code == 403
     assert response.json()["error"]["code"] == "FORBIDDEN"
+
+
+async def test_risk_state_scopes_reconciliation_and_reports_global_stop(
+    client, auth_headers, admin_user, trader_user, login, db_session
+):
+    db_session.add_all([
+        AccountSnapshot(user_id=admin_user.id, mode="TESTNET", total_wallet_balance=100),
+        ReconciliationRun(user_id=trader_user.id, mode="TESTNET", blocking=True),
+        ReconciliationRun(mode="MAINNET", blocking=True),
+        TradingControlState(id=1, emergency_stop=True),
+    ])
+    await db_session.commit()
+    trader_headers = await login(TRADER_USERNAME, TRADER_PASSWORD)
+    url = "/api/v1/risk/state?mode=TESTNET"
+    admin = await client.get(url, headers=auth_headers)
+    trader = await client.get(url, headers=trader_headers)
+    assert admin.status_code == trader.status_code == 200
+    assert admin.json()["snapshot_stale"] is False
+    assert trader.json()["snapshot_stale"] is True
+    assert "EMERGENCY_STOP" in admin.json()["reason_codes"]
+    assert "RECONCILIATION_BLOCKING" not in admin.json()["reason_codes"]
+    assert "RECONCILIATION_BLOCKING" in trader.json()["reason_codes"]
+    mainnet = await client.get("/api/v1/risk/state?mode=MAINNET", headers=auth_headers)
+    assert "MAINNET_DISABLED" in mainnet.json()["reason_codes"]
+    assert "RECONCILIATION_BLOCKING" in mainnet.json()["reason_codes"]
 
 
 async def test_read_endpoints_require_authentication(client):

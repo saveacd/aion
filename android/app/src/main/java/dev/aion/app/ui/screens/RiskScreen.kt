@@ -47,6 +47,7 @@ import dev.aion.app.data.RiskEventDto
 import dev.aion.app.data.RiskEventsResponse
 import dev.aion.app.data.RiskPolicyDto
 import dev.aion.app.data.RiskPolicyResponse
+import dev.aion.app.data.RiskStateDto
 import dev.aion.app.data.SystemStatusDto
 import dev.aion.app.ui.BaseViewModel
 import dev.aion.app.ui.GlobalRefreshEffect
@@ -80,6 +81,7 @@ class RiskViewModel(container: AppContainer) : BaseViewModel(container) {
     val events = MutableStateFlow(Loadable<RiskEventsResponse>())
     val decisions = MutableStateFlow(Loadable<RiskDecisionsResponse>())
     val system = MutableStateFlow(Loadable<SystemStatusDto>())
+    val accountRisk = MutableStateFlow(Loadable<RiskStateDto>())
 
     val controlBusy = MutableStateFlow(false)
     val controlError = MutableStateFlow<String?>(null)
@@ -93,6 +95,7 @@ class RiskViewModel(container: AppContainer) : BaseViewModel(container) {
     }
 
     fun refresh() {
+        load(accountRisk) { container.repository.riskState() }
         load(policy) { container.repository.policy() }
         load(events) { container.repository.riskEvents(50) }
         load(decisions) { container.repository.decisions(30) }
@@ -106,6 +109,7 @@ class RiskViewModel(container: AppContainer) : BaseViewModel(container) {
         viewModelScope.launch {
             when (val result = container.repository.setControl(action, enabled, reason)) {
                 is ApiResult.Success -> {
+                    load(accountRisk) { container.repository.riskState() }
                     load(system) { container.repository.systemStatus() }
                     load(events) { container.repository.riskEvents(50) }
                 }
@@ -165,6 +169,7 @@ fun RiskScreen(container: AppContainer) {
     val eventsState by vm.events.collectAsState()
     val decisionsState by vm.decisions.collectAsState()
     val systemState by vm.system.collectAsState()
+    val accountRisk by vm.accountRisk.collectAsState()
     val controlBusy by vm.controlBusy.collectAsState()
     val controlError by vm.controlError.collectAsState()
     val policySaving by vm.policySaving.collectAsState()
@@ -228,6 +233,21 @@ fun RiskScreen(container: AppContainer) {
         contentPadding = PaddingValues(16.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
+        item {
+            AionCard {
+                Text("账户风控状态", style = MaterialTheme.typography.titleMedium)
+                val state = accountRisk.data
+                if (accountRisk.error != null) {
+                    Text("账户风控状态暂不可用", color = AionColors.Muted)
+                } else if (state != null) {
+                    val snapshot = if (state.snapshotStale) "账户快照不可用或过期" else formatTime(state.snapshotAt)
+                    Text("${state.mode} · $snapshot", color = AionColors.Muted)
+                    Text(state.reasonCodes.joinToString("、").ifBlank { "当前未报告账户级拦截" })
+                } else {
+                    Text("读取账户状态…", color = AionColors.Muted)
+                }
+            }
+        }
         item {
             AionCard {
                 Row(verticalAlignment = Alignment.CenterVertically) {

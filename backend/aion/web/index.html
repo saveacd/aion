@@ -965,11 +965,12 @@ async function loadAI() {
 async function loadRisk() {
   const el = $("p-risk");
   try {
-    const [pol, events, decisions, sys] = await Promise.all([
+    const [pol, events, decisions, sys, accountRisk] = await Promise.all([
       api("/risk/policy").catch(() => null),
       api("/risk/events?limit=10").catch(() => ({ items: [] })),
       api("/risk/decisions?limit=10").catch(() => ({ items: [] })),
       api("/system/status").catch(() => null),
+      api("/risk/state").catch(() => null),
     ]);
     const p = pol?.policy;
     const ctl = sys?.controls;
@@ -988,6 +989,11 @@ async function loadRisk() {
           <span class="k">最低置信度</span><span class="v">${p.min_confidence}</span>
           <span class="k">强制止损</span><span class="v">${p.required_stop_loss ? "是" : "否"}</span>
         </div>` : '<div class="mutedbox">暂无风控策略</div>'}
+      </div>
+      <div class="card"><h2>账户风控状态</h2>
+        ${accountRisk ? `<div class="li-sub">${esc(accountRisk.mode)} · ${accountRisk.snapshot_stale ? "账户快照不可用或过期" : "快照 " + esc(dt(accountRisk.snapshot_at))}</div>
+        <div class="li-sub">${(accountRisk.reason_codes || []).map(esc).join("、") || "当前未报告账户级拦截"}</div>`
+        : '<div class="mutedbox">账户风控状态暂不可用</div>'}
       </div>
       <div class="card"><h2>全局开关</h2>
         <div class="row"><span class="label">停止新开仓</span><span class="val ${ctl?.stop_new_trades ? "down" : "up"}">${ctl?.stop_new_trades ? "已开启" : "正常"}</span></div>

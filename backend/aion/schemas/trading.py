@@ -196,6 +196,15 @@ class PortfolioOut(AionModel):
     positions: list[PositionOut] = Field(default_factory=list)
 
 
+class RiskStateOut(AionModel):
+    mode: str
+    snapshot_at: dt.datetime | None
+    snapshot_stale: bool
+    reconciliation_blocking: bool
+    exchange_connected: bool
+    reason_codes: list[str]
+
+
 class ClosePositionRequest(AionModel):
     symbol: str = Field(min_length=3, max_length=32)
     position_side: PositionSide

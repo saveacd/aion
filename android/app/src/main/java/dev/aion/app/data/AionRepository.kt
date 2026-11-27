@@ -125,6 +125,8 @@ class AionRepository(
 
     suspend fun policy(): ApiResult<RiskPolicyResponse> = safe { api.api().policy() }
 
+    suspend fun riskState(): ApiResult<RiskStateDto> = safe { api.api().riskState() }
+
     suspend fun updatePolicy(fields: Map<String, JsonElement>): ApiResult<RiskPolicyResponse> =
         safe { api.api().updatePolicy(JsonObject(fields)) }
 

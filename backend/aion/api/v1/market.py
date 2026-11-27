@@ -14,7 +14,6 @@ from aion.models.base import utcnow
 from aion.models.market import (
     DerivativesSnapshot,
     MarketCandle,
-    MarketSnapshot,
     MarketSymbol,
 )
 from aion.quant.datasets import INTERVAL_SECONDS
@@ -26,7 +25,8 @@ from aion.schemas.market import (
     SymbolInfo,
     TickerOut,
 )
-from aion.services.market_stream import fetch_live_klines, latest_price, recent_market_events
+from aion.services.market_stream import fetch_live_klines, recent_market_events
+from aion.services.trading_tools import get_market_snapshot
 
 router = APIRouter(prefix="/market", tags=["market"])
 
@@ -55,12 +55,6 @@ class DerivativesResponse(AionModel):
 
 def _normalize(symbol: str) -> str:
     return symbol.strip().upper()
-
-
-def _is_stale(ts: dt.datetime | None, threshold_seconds: int) -> bool:
-    if ts is None:
-        return True
-    return (utcnow() - ts).total_seconds() > threshold_seconds
 
 
 @router.get("/symbols", response_model=SymbolList)
@@ -203,31 +197,8 @@ async def snapshot(
     symbol: Annotated[str, Path(pattern=SYMBOL_PATTERN)],
 ) -> TickerResponse:
     normalized = _normalize(symbol)
-    live = latest_price(normalized)
-    stmt = (
-        select(MarketSnapshot)
-        .where(MarketSnapshot.symbol == normalized)
-        .order_by(MarketSnapshot.captured_at.desc())
-        .limit(1)
-    )
-    row = (await db.execute(stmt)).scalar_one_or_none()
-    if row is None and live is None:
-        return TickerResponse(has_data=False, symbol=normalized, ticker=None)
-
-    return TickerResponse(
-        has_data=True,
-        symbol=normalized,
-        ticker=TickerOut(
-            symbol=normalized,
-            last_price=live["price"] if live else row.last_price,
-            mark_price=row.mark_price if row else None,
-            index_price=row.index_price if row else None,
-            price_change_pct_24h=live["change_pct"] if live else None,
-            volume_24h=row.volume_24h if row else None,
-            source_ts=live["ts"] if live else (row.source_ts if row else None),
-            stale=False if live else _is_stale(row.captured_at, settings.market_stale_seconds),
-        ),
-    )
+    ticker = await get_market_snapshot(db, settings, normalized)
+    return TickerResponse(has_data=ticker is not None, symbol=normalized, ticker=ticker)
 
 
 @router.get("/derivatives/{symbol}", response_model=DerivativesResponse)

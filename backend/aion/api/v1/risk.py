@@ -15,12 +15,14 @@ from pydantic import Field
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from aion.api.deps import CurrentUser, DbSession, record_audit, scope_to_user
+from aion.api.deps import CurrentUser, DbSession, SettingsDep, record_audit, scope_to_user
+from aion.core.config import TradingMode
 from aion.core.errors import AppError, ErrorCode
 from aion.models.account import RiskEvent
 from aion.models.trading import RiskDecision, RiskPolicy
 from aion.schemas.common import AionModel, Money, ORMModel
-from aion.schemas.trading import RiskDecisionOut
+from aion.schemas.trading import RiskDecisionOut, RiskStateOut
+from aion.services.trading_tools import get_risk_state
 
 router = APIRouter(prefix="/risk", tags=["risk"])
 
@@ -140,6 +142,15 @@ async def _effective_policy(db: AsyncSession, user_id: uuid.UUID) -> RiskPolicy 
         .limit(1)
     )
     return (await db.execute(stmt)).scalar_one_or_none()
+
+
+@router.get("/state", response_model=RiskStateOut)
+async def risk_state(
+    db: DbSession, settings: SettingsDep, user: CurrentUser, mode: TradingMode | None = None,
+) -> RiskStateOut:
+    return await get_risk_state(
+        db, settings, user_id=user.id, mode=mode or settings.resolve_trading_mode(),
+    )
 
 
 @router.get("/policy", response_model=PolicyResponse)

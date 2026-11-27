@@ -427,13 +427,17 @@ async def evaluate_intent(db: AsyncSession, intent: TradeIntent) -> RiskDecision
     return decision
 
 
-async def snapshot_status(db: AsyncSession, mode: str) -> dict[str, Any]:
+async def snapshot_status(
+    db: AsyncSession, mode: str, *, user_id: uuid.UUID | None = None,
+) -> dict[str, Any]:
     """Small summary used by /system/status and the dashboard."""
-    snapshot = await _latest_snapshot(db, mode)
-    blocking = await _reconciliation_blocking(db, mode)
+    snapshot = await _latest_snapshot(db, mode, user_id)
+    blocking = await _reconciliation_blocking(db, mode, user_id)
     return {
         "has_account_snapshot": snapshot is not None,
         "equity_usd": str(snapshot.total_wallet_balance) if snapshot else None,
         "unrealized_pnl_usd": str(snapshot.total_unrealized_pnl) if snapshot else None,
         "reconciliation_blocking": blocking,
+        "snapshot_at": snapshot.captured_at if snapshot else None,
+        "exchange_connected": await _exchange_connected(db, mode, user_id),
     }
