@@ -216,6 +216,20 @@ class CancelOrderRequest(AionModel):
     reason: str | None = Field(default=None, max_length=200)
 
 
+class AmendOrderRequest(AionModel):
+    price: Price = Field(gt=0)
+    quantity: Qty = Field(gt=0)
+
+
+class AmendOrderPreview(AionModel):
+    order_id: uuid.UUID
+    status: str
+    proposed_price: Price
+    proposed_total_quantity: Qty
+    filled_quantity: Qty
+    proposed_remaining_quantity: Qty
+
+
 class CancelOrderResult(AionModel):
     canceled: bool
     order_id: uuid.UUID

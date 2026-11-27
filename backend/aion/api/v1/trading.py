@@ -31,6 +31,8 @@ from aion.models.base import utcnow
 from aion.models.trading import Order, RiskDecision, TradeIntent
 from aion.schemas.common import AionModel
 from aion.schemas.trading import (
+    AmendOrderPreview,
+    AmendOrderRequest,
     CancelOrderRequest,
     CancelOrderResult,
     FillOut,
@@ -42,7 +44,7 @@ from aion.schemas.trading import (
     TradeIntentOut,
 )
 from aion.services.trading_tools import cancel_order as cancel_account_order
-from aion.services.trading_tools import get_fills, get_open_orders, get_order_status
+from aion.services.trading_tools import get_fills, get_open_orders, get_order_status, preview_order_amendment
 
 router = APIRouter(prefix="/trading", tags=["trading"])
 
@@ -309,6 +311,15 @@ async def list_fills(
         limit=limit, offset=offset, administrative_read=user.is_admin,
     )
     return FillList(items=items, total=total, limit=limit, offset=offset)
+
+
+@router.post("/orders/{order_id}/amend-preview", response_model=AmendOrderPreview)
+async def amend_preview(
+    order_id: uuid.UUID, payload: AmendOrderRequest, db: DbSession, user: CurrentUser,
+) -> AmendOrderPreview:
+    return await preview_order_amendment(
+        db, user_id=user.id, order_id=order_id, price=payload.price, quantity=payload.quantity,
+    )
 
 
 @router.post("/orders/{order_id}/cancel", status_code=202, response_model=CancelOrderResult)

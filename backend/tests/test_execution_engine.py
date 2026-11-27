@@ -358,6 +358,75 @@ def test_cancel_timeout_marks_unknown() -> None:
 
 
 @pytest.mark.asyncio(loop_scope="session")
+async def test_amend_preview_keeps_side_quantity_notional_and_owner_boundaries(
+    client, auth_headers, admin_user, trader_user, login, db_session,
+) -> None:
+    from conftest import TRADER_PASSWORD, TRADER_USERNAME
+
+    order = Order(
+        user_id=admin_user.id, client_order_id="amend-preview", symbol="BTCUSDT",
+        side="BUY", order_type="LIMIT", status="PARTIALLY_FILLED", mode="TESTNET",
+        quantity=D("0.010"), filled_quantity=D("0.004"), price=D("20000"),
+    )
+    db_session.add(order)
+    await db_session.commit()
+    path = f"/api/v1/trading/orders/{order.id}/amend-preview"
+    requested = {"quantity": "0.008", "price": "19500"}
+    response = await client.post(path, json=requested, headers=auth_headers)
+    assert response.status_code == 200
+    assert D(response.json()["proposed_remaining_quantity"]) == D("0.004")
+    for change in [
+        {"quantity": "0.004"}, {"quantity": "0.011"}, {"price": "20001"},
+    ]:
+        response = await client.post(path, json=requested | change, headers=auth_headers)
+        assert response.status_code == 409
+    trader_headers = await login(TRADER_USERNAME, TRADER_PASSWORD)
+    assert (await client.post(path, json=requested, headers=trader_headers)).status_code == 404
+    await db_session.refresh(order)
+    assert order.price == D("20000") and order.quantity == D("0.010")
+
+
+def test_binance_modify_limit_uses_signed_put_and_never_replays_ambiguous_write() -> None:
+    import httpx
+
+    from aion.exchange.client import BinanceFuturesClient
+
+    calls = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(request.method)
+        assert request.url.path == "/fapi/v1/order"
+        assert request.headers["X-MBX-APIKEY"] == "test-key"
+        assert request.url.params["signature"]
+        assert request.url.params["orderId"] == "42"
+        assert "origClientOrderId" not in request.url.params
+        assert request.url.params["symbol"] == "BTCUSDT"
+        assert request.url.params["side"] == "BUY"
+        assert request.url.params["quantity"] == "0.009"
+        assert request.url.params["price"] == "19800"
+        if len(calls) == 1:
+            return httpx.Response(200, json={"orderId": 42, "origQty": "0.009", "price": "19800", "status": "NEW"})
+        return httpx.Response(503, json={"code": -1007, "msg": "execution status unknown"})
+
+    async def scenario():
+        client = BinanceFuturesClient("test-key", "test-secret", transport=httpx.MockTransport(handler))
+        try:
+            params = {"symbol": "BTCUSDT", "side": "BUY", "quantity": D("0.009"), "price": D("19800"),
+                      "order_id": "42", "client_order_id": "local-42"}
+            ack = await client.modify_order(**params)
+            assert ack.order_id == "42" and ack.orig_qty == D("0.009")
+            with pytest.raises(BinanceAPIError):
+                await client.modify_order(**params)
+            with pytest.raises(ValueError, match="finite"):
+                await client.modify_order(**(params | {"price": D("NaN")}))
+        finally:
+            await client.aclose()
+
+    run(scenario())
+    assert calls == ["PUT", "PUT"]
+
+
+@pytest.mark.asyncio(loop_scope="session")
 @pytest.mark.parametrize("case", ["wrong_position", "wrong_type", "wrong_trigger", "not_reducing", "missing"])
 async def test_live_protection_requires_match_and_can_replace_missing_order(
     admin_user, db_session, monkeypatch, case,

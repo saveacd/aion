@@ -16,7 +16,7 @@ from aion.core.errors import AppError, ErrorCode
 from aion.exchange.errors import ExchangeError
 from aion.execution.engine import ExecutionEngine, ExecutionError
 from aion.execution.reconcile import LIVE_ORDER_STATUSES
-from aion.execution.state import TERMINAL_STATES
+from aion.execution.state import TERMINAL_STATES, OrderState
 from aion.models.account import AccountSnapshot, PositionSnapshot, TradingControlState
 from aion.models.autopilot import LivePosition
 from aion.models.base import utcnow
@@ -26,6 +26,7 @@ from aion.risk.service import snapshot_status
 from aion.schemas.market import TickerOut
 from aion.schemas.trading import (
     AccountOut,
+    AmendOrderPreview,
     FillOut,
     OrderDetail,
     OrderEventOut,
@@ -41,6 +42,40 @@ from aion.services.live_trading import (
     resolve_live_client,
 )
 from aion.services.market_stream import latest_price, recent_market_events
+
+
+async def preview_order_amendment(
+    db: AsyncSession, *, user_id: uuid.UUID, order_id: uuid.UUID,
+    price: Decimal, quantity: Decimal,
+) -> AmendOrderPreview:
+    """Check a conservative amendment envelope against the local order ledger."""
+    order = await db.get(Order, order_id)
+    if order is None or order.user_id != user_id:
+        raise AppError(ErrorCode.NOT_FOUND, "Order not found.")
+    if (
+        order.mode not in LIVE_MODES or order.purpose != "ENTRY" or order.reduce_only
+        or order.order_type != "LIMIT" or order.time_in_force != "GTC"
+        or order.status not in {OrderState.ACKNOWLEDGED, OrderState.PARTIALLY_FILLED}
+        or order.price is None or order.price <= 0 or order.side not in {"BUY", "SELL"}
+    ):
+        raise AppError(ErrorCode.CONFLICT, "Only working GTC entry limits support amendment previews.")
+    if not price.is_finite() or not quantity.is_finite() or price <= 0 or quantity <= 0:
+        raise AppError(ErrorCode.VALIDATION_ERROR, "Price and total quantity must be finite and positive.")
+    if (
+        quantity <= order.filled_quantity or quantity > order.quantity
+        or price * quantity > order.price * order.quantity
+        or (order.side == "BUY" and price > order.price)
+        or (order.side == "SELL" and price < order.price)
+    ):
+        raise AppError(ErrorCode.CONFLICT, "Proposed change exceeds the local amendment envelope.")
+    return AmendOrderPreview(
+        order_id=order.id,
+        status=order.status,
+        proposed_price=price,
+        proposed_total_quantity=quantity,
+        filled_quantity=order.filled_quantity,
+        proposed_remaining_quantity=quantity - order.filled_quantity,
+    )
 
 
 async def place_order(

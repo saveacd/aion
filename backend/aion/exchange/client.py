@@ -173,11 +173,10 @@ class BinanceFuturesClient(MarketAPI, AccountAPI, OrdersAPI):
 
             self._record_weight(response)
             payload = self._decode(response, method, path)
-            # Order placement must never be blindly retried: if the first
-            # request actually reached the exchange, resending the same order
-            # can double the position.surface errors instead.
-            order_post = (
-                method.upper() == "POST"
+            # An ambiguous placement or amendment needs an order lookup.
+            # Replaying the write can alter exposure or queue priority.
+            order_write = (
+                method.upper() in {"POST", "PUT"}
                 and path in {"/fapi/v1/order", "/fapi/v1/batchOrders"}
             )
 
@@ -192,7 +191,7 @@ class BinanceFuturesClient(MarketAPI, AccountAPI, OrdersAPI):
                 await self.sync_time()
                 continue
 
-            if error.retryable and attempt < self._max_retries and not order_post:
+            if error.retryable and attempt < self._max_retries and not order_write:
                 delay = self._backoff_base_seconds * (2**attempt)
                 attempt += 1
                 await self._sleep_fn(delay)

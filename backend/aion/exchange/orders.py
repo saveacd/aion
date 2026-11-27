@@ -163,6 +163,33 @@ class OrdersAPI:
         payload = await self._signed_request("DELETE", "/fapi/v1/order", params)  # type: ignore[attr-defined]
         return parse_order(payload)
 
+    async def modify_order(
+        self,
+        *,
+        symbol: str,
+        side: str,
+        quantity: Decimal,
+        price: Decimal,
+        order_id: str | None = None,
+        client_order_id: str | None = None,
+    ) -> OrderAck:
+        """Amend an existing USDⓈ-M limit order using its total quantity."""
+        if side not in {"BUY", "SELL"}:
+            raise ValueError("order side must be BUY or SELL")
+        if not quantity.is_finite() or quantity <= D0 or not price.is_finite() or price <= D0:
+            raise ValueError("price and total quantity must be finite and positive")
+        params: dict[str, Any] = {
+            "symbol": symbol, "side": side, "quantity": str(quantity), "price": str(price),
+        }
+        if order_id:
+            params["orderId"] = order_id
+        elif client_order_id:
+            params["origClientOrderId"] = client_order_id
+        else:
+            raise ValueError("modification requires an exchange or client order ID")
+        payload = await self._signed_request("PUT", "/fapi/v1/order", params)  # type: ignore[attr-defined]
+        return parse_order(payload)
+
     async def query_order(
         self,
         *,
