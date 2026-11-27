@@ -22,11 +22,13 @@ from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
 from typing import Any, Protocol
 
-from sqlalchemy import select
+from sqlalchemy import Select, and_, or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import aliased
 
 from aion.exchange.errors import BinanceAPIError, ExchangeNetworkError, ExchangeTimeout
+from aion.exchange.orders import OrderAck
 from aion.exchange.symbols import SymbolRuleError, SymbolRules
 from aion.execution.state import (
     TERMINAL_STATES,
@@ -43,6 +45,25 @@ D0 = D("0")
 CONDITIONAL_TYPES = frozenset({"STOP", "STOP_MARKET", "TAKE_PROFIT", "TAKE_PROFIT_MARKET"})
 PROTECTIVE_TYPES = frozenset({"STOP", "STOP_MARKET"})
 _SENSITIVE_KEYS = frozenset({"signature", "apiKey", "api_key", "secret", "apiSecret"})
+
+
+def _pending_amendments() -> Select[tuple[OrderEvent]]:
+    result = aliased(OrderEvent)
+    finished = select(result.id).where(
+        result.order_id == OrderEvent.order_id,
+        result.event_type == "AMEND_RESULT",
+        result.payload["request_id"].as_string() == OrderEvent.payload["request_id"].as_string(),
+    ).correlate(OrderEvent).exists()
+    return select(OrderEvent).where(OrderEvent.event_type == "AMEND_REQUEST", ~finished)
+
+
+def record_amendment_result(
+    session: AsyncSession, order: Order, request_id: str, outcome: str, reasons: list[str] | None = None,
+) -> None:
+    session.add(OrderEvent(
+        order_id=order.id, event_type="AMEND_RESULT", to_status=order.status,
+        payload={"request_id": request_id, "outcome": outcome, "reason_codes": reasons or []},
+    ))
 
 
 class ExecutionError(Exception):
@@ -366,33 +387,92 @@ class ExecutionEngine:
         await self._transition(session, order, target, event_type)
         return target
 
-    async def apply_amendment_ack(self, session: AsyncSession, order: Order, ack: Any) -> None:
-        """Apply a verified amendment result, including a possible terminal race."""
-        if ack.price > D0 and ack.orig_qty >= max(order.filled_quantity, ack.executed_qty):
-            order.price = ack.price
-            order.quantity = ack.orig_qty
-        self._absorb_ack(order, ack)
-        target = from_exchange_status(ack.status)
-        if target is not OrderState.UNKNOWN and can_transition(_state_of(order), target):
-            await self._transition(session, order, target, "AMEND_EXCHANGE_ACK")
+    @staticmethod
+    def matches_limit_order(order: Order, ack: OrderAck) -> bool:
+        return (
+            ack.symbol == order.symbol and ack.side == order.side and ack.order_type == "LIMIT"
+            and (not ack.client_order_id or ack.client_order_id == order.client_order_id)
+            and (
+                ack.order_id == order.exchange_order_id if order.exchange_order_id
+                else ack.client_order_id == order.client_order_id
+            )
+        )
 
-    async def recover_pending(self, *, user_id: uuid.UUID, mode: str) -> int:
-        """Resolve persisted submissions through exchange queries only."""
+    async def confirm_amendment(
+        self, session: AsyncSession, order: Order, *, request_id: str, price: Decimal,
+        quantity: Decimal, ack: OrderAck | None = None,
+    ) -> str | None:
+        """Resolve a locked order's pending amendment from exchange evidence."""
+        if ack is None or not self.matches_limit_order(order, ack):
+            try:
+                ack = await self._client.query_order(
+                    symbol=order.symbol, order_id=order.exchange_order_id,
+                    client_order_id=None if order.exchange_order_id else order.client_order_id,
+                )
+            except (BinanceAPIError, ExchangeNetworkError, ExchangeTimeout):
+                return None
+        if not self.matches_limit_order(order, ack):
+            return None
+
+        current = _state_of(order)
+        target = from_exchange_status(ack.status)
+        if target is OrderState.UNKNOWN or (current is not target and not can_transition(current, target)):
+            return None
+        if ack.executed_qty < order.filled_quantity or ack.price <= D0 or ack.orig_qty < ack.executed_qty:
+            return None
+        terminal = target in TERMINAL_STATES
+        applied = (
+            target in {OrderState.ACKNOWLEDGED, OrderState.PARTIALLY_FILLED}
+            and (ack.price, ack.orig_qty) == (price, quantity)
+        )
+        if not (terminal or applied):
+            if (ack.price, ack.orig_qty) == (order.price, order.quantity):
+                await self._apply_ack(session, order, ack, event_type="RECOVERY_ACK")
+            return None
+
+        order.price = ack.price
+        order.quantity = ack.orig_qty
+        self._absorb_ack(order, ack)
+        if can_transition(current, target):
+            await self._transition(session, order, target, "AMEND_EXCHANGE_ACK")
+        outcome = "TERMINAL" if terminal else "APPLIED"
+        record_amendment_result(session, order, request_id, outcome)
+        return outcome
+
+    async def recover_pending(self, *, user_id: uuid.UUID, mode: str, owned_client: bool = True) -> int:
+        """Resolve persisted requests through exchange queries only."""
         recoverable = {
             OrderState.SUBMITTED, OrderState.UNKNOWN, OrderState.CANCEL_PENDING,
             OrderState.ACKNOWLEDGED, OrderState.PARTIALLY_FILLED,
         }
+        pending = _pending_amendments().where(OrderEvent.order_id == Order.id).correlate(Order).exists()
+        active = Order.status.in_(tuple(recoverable))
+        eligible = or_(active, pending) if owned_client else and_(active, ~pending)
         async with self._session_factory() as session:
             ids = (await session.scalars(select(Order.id).where(
-                Order.user_id == user_id, Order.mode == mode,
-                Order.status.in_(tuple(recoverable)),
-            ).order_by(Order.updated_at.asc()).limit(100))).all()
+                Order.user_id == user_id, Order.mode == mode, eligible,
+            ).order_by(pending.desc(), Order.updated_at.asc()).limit(100))).all()
 
         resolved = 0
         for order_id in ids:
             async with self._session_factory() as session:
                 order = await session.get(Order, order_id, with_for_update=True)
-                if order is None or _state_of(order) not in recoverable:
+                if order is None or order.user_id != user_id or order.mode != mode:
+                    continue
+                claim = await session.scalar(
+                    _pending_amendments().where(OrderEvent.order_id == order.id)
+                    .order_by(OrderEvent.created_at.desc(), OrderEvent.id.desc()).limit(1)
+                )
+                if claim is not None:
+                    if owned_client:
+                        outcome = await self.confirm_amendment(
+                            session, order, request_id=claim.payload["request_id"],
+                            price=Decimal(claim.payload["price"]), quantity=Decimal(claim.payload["quantity"]),
+                        )
+                        resolved += outcome is not None
+                        await session.commit()
+                    continue
+                if _state_of(order) not in recoverable:
                     continue
                 ack = await self._confirm_after_ambiguous(session, order, "RECOVERY")
                 if ack is not None:

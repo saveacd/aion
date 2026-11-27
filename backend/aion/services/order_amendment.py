@@ -13,9 +13,8 @@ from aion.core.db import get_sessionmaker
 from aion.core.errors import AppError, ErrorCode
 from aion.exchange.client import BinanceFuturesClient
 from aion.exchange.errors import BinanceAPIError, ExchangeNetworkError, ExchangeTimeout
-from aion.exchange.orders import OrderAck
 from aion.exchange.symbols import SymbolRuleError
-from aion.execution.engine import ExecutionEngine
+from aion.execution.engine import ExecutionEngine, record_amendment_result
 from aion.execution.state import TERMINAL_STATES, OrderState, from_exchange_status
 from aion.models.autopilot import AutopilotConfig
 from aion.models.trading import Order, OrderEvent, TradeIntent
@@ -44,29 +43,9 @@ def _result(order: Order, request_id: uuid.UUID, outcome: str, reasons: list[str
 async def _finish(
     db: AsyncSession, order: Order, request_id: uuid.UUID, outcome: str, reasons: list[str] | None = None,
 ) -> AmendOrderResult:
-    db.add(OrderEvent(
-        order_id=order.id, event_type="AMEND_RESULT", to_status=order.status,
-        payload={"request_id": str(request_id), "outcome": outcome, "reason_codes": reasons or []},
-    ))
+    record_amendment_result(db, order, str(request_id), outcome, reasons)
     await db.commit()
     return _result(order, request_id, outcome, reasons)
-
-
-async def _query(client: BinanceFuturesClient, order: Order) -> OrderAck:
-    return await client.query_order(
-        symbol=order.symbol, order_id=order.exchange_order_id,
-        client_order_id=None if order.exchange_order_id else order.client_order_id,
-    )
-
-
-def _same_order(order: Order, ack: OrderAck) -> bool:
-    return (
-        ack.symbol == order.symbol and ack.side == order.side and ack.order_type == "LIMIT"
-        and (
-            ack.order_id == order.exchange_order_id if order.exchange_order_id
-            else ack.client_order_id == order.client_order_id
-        )
-    )
 
 
 async def _check_preflight(
@@ -93,9 +72,12 @@ async def _check_preflight(
         or (order.side == "SELL" and payload.price >= original.stop_loss)
     ):
         return ["PROTECTIVE_TRIGGER_CONFLICT"]
-    ack = await _query(client, order)
+    ack = await client.query_order(
+        symbol=order.symbol, order_id=order.exchange_order_id,
+        client_order_id=None if order.exchange_order_id else order.client_order_id,
+    )
     if (
-        not _same_order(order, ack) or ack.orig_qty != order.quantity or ack.price != order.price
+        not ExecutionEngine.matches_limit_order(order, ack) or ack.orig_qty != order.quantity or ack.price != order.price
         or from_exchange_status(ack.status) not in {OrderState.ACKNOWLEDGED, OrderState.PARTIALLY_FILLED}
         or payload.quantity <= max(ack.executed_qty, order.filled_quantity)
     ):
@@ -161,6 +143,9 @@ async def amend_order(
             prior_terms = (order.price, order.quantity, order.filled_quantity)
             await db.commit()
             await db.refresh(order, with_for_update=True)
+            final = await _event(db, order, "AMEND_RESULT", request_id)
+            if final is not None:
+                return _result(order, request_id, final.payload["outcome"], final.payload["reason_codes"])
             if order.status in TERMINAL_STATES:
                 return await _finish(db, order, request_id, "TERMINAL")
             if (
@@ -180,21 +165,12 @@ async def amend_order(
             except (ExchangeNetworkError, ExchangeTimeout):
                 pass
 
-        if ack is None or not _same_order(order, ack):
-            try:
-                ack = await _query(client, order)
-            except (BinanceAPIError, ExchangeNetworkError, ExchangeTimeout):
-                return _result(order, request_id, "PENDING", ["EXCHANGE_OUTCOME_UNCONFIRMED"])
-        if _same_order(order, ack):
-            status = from_exchange_status(ack.status)
-            terminal = status in TERMINAL_STATES
-            applied = (
-                status in {OrderState.ACKNOWLEDGED, OrderState.PARTIALLY_FILLED}
-                and ack.price == payload.price and ack.orig_qty == payload.quantity
-            )
-            if terminal or applied:
-                await ExecutionEngine(client, get_sessionmaker()).apply_amendment_ack(db, order, ack)
-                return await _finish(db, order, request_id, "TERMINAL" if terminal else "APPLIED")
+        outcome = await ExecutionEngine(client, get_sessionmaker()).confirm_amendment(
+            db, order, request_id=str(request_id), price=payload.price, quantity=payload.quantity, ack=ack,
+        )
+        await db.commit()
+        if outcome is not None:
+            return _result(order, request_id, outcome)
         return _result(order, request_id, "PENDING", ["EXCHANGE_OUTCOME_UNCONFIRMED"])
     finally:
         await client.aclose()

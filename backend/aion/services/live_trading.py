@@ -930,13 +930,18 @@ async def _sync_user_mode(
     mode: str,
 ) -> None:
     async with session_factory() as db:
-        client = await resolve_live_client(db, settings, user_id, mode)
+        client = await resolve_live_client(db, settings, user_id, mode, allow_operator_fallback=False)
+        owned_client = client is not None
+        if client is None:
+            client = await resolve_live_client(db, settings, user_id, mode)
         cfg = await db.get(AutopilotConfig, user_id)
     if client is None:
         return
     hold_limit_minutes = int(cfg.max_holding_minutes) if cfg and cfg.intraday else None
     try:
-        await ExecutionEngine(client, session_factory).recover_pending(user_id=user_id, mode=mode)
+        await ExecutionEngine(client, session_factory).recover_pending(
+            user_id=user_id, mode=mode, owned_client=owned_client,
+        )
         info = await client.account_info()
         open_positions = [p for p in await client.positions() if p.is_open]
 

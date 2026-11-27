@@ -358,7 +358,9 @@ def test_cancel_timeout_marks_unknown() -> None:
 
 
 @pytest.mark.asyncio(loop_scope="session")
-@pytest.mark.parametrize("scenario", ["applied", "timeout", "risk_refused", "filled_during_amend"])
+@pytest.mark.parametrize("scenario", [
+    "applied", "timeout", "risk_refused", "filled_during_amend", "restart_applied", "restart_terminal",
+])
 async def test_amend_execution_records_request_and_never_replays_ambiguous_write(
     client, auth_headers, admin_user, db_session, monkeypatch, scenario,
 ) -> None:
@@ -380,26 +382,26 @@ async def test_amend_execution_records_request_and_never_replays_ambiguous_write
     )])
     await db_session.commit()
     calls = []
-    confirmed_later = False
+    recovered_ack = None
+    ambiguous = scenario in {"timeout", "restart_applied", "restart_terminal"}
 
-    def ack(price, quantity, *, status="NEW", filled=D(0)):
+    def ack(price, quantity, *, status="NEW", filled=D(0), client_order_id="amend-execution"):
         return OrderAck(
             symbol="BTCUSDT", status=status, side="BUY", order_type="LIMIT", order_id="42",
-            orig_qty=D(quantity), price=D(price), executed_qty=filled,
+            client_order_id=client_order_id, orig_qty=D(quantity), price=D(price), executed_qty=filled,
         )
 
     async def query_order(**kwargs):
         calls.append("query")
-        if confirmed_later:
-            return ack("19500", "0.008")
-        return ack("20000", "0.010")
+        assert kwargs["order_id"] == "42" or kwargs["client_order_id"] == "amend-execution"
+        return recovered_ack or ack("20000", "0.010")
 
     async def modify_order(**kwargs):
         async with get_sessionmaker()() as other:
             event = await other.scalar(select(OrderEvent).where(OrderEvent.event_type == "AMEND_REQUEST"))
             assert event is not None
         calls.append("modify")
-        if scenario == "timeout":
+        if ambiguous:
             raise ExchangeTimeout("write timeout")
         if scenario == "filled_during_amend":
             return ack("20000", "0.010", status="FILLED", filled=D("0.010"))
@@ -430,17 +432,48 @@ async def test_amend_execution_records_request_and_never_replays_ambiguous_write
         assert first.json()["outcome"] == "REJECTED" and "modify" not in calls
         assert first.json()["reason_codes"] == ["STOP_NEW_TRADES"]
         return
-    if scenario == "timeout":
+    if ambiguous:
         assert first.json()["outcome"] == "PENDING"
         blocked = await client.post(path, headers=auth_headers, json=payload | {"request_id": str(uuid.uuid4())})
         assert blocked.status_code == 409
-        confirmed_later = True
+        if scenario == "timeout":
+            recovered_ack = ack("19500", "0.008")
+        else:
+            worker = ExecutionEngine(SimpleNamespace(query_order=query_order), get_sessionmaker())
+            previous_calls = len(calls)
+            assert await worker.recover_pending(user_id=uuid.uuid4(), mode="TESTNET") == 0
+            assert await worker.recover_pending(user_id=admin_user.id, mode="MAINNET") == 0
+            assert await worker.recover_pending(user_id=admin_user.id, mode="TESTNET", owned_client=False) == 0
+            assert len(calls) == previous_calls
+            recovered_ack = ack("19500", "0.008", client_order_id="other-order")
+            assert await worker.recover_pending(user_id=admin_user.id, mode="TESTNET") == 0
+            if scenario == "restart_terminal":
+                # An order stream may record the cancellation before the worker resumes.
+                await db_session.refresh(order)
+                order.status = "CANCELED"
+                await db_session.commit()
+                recovered_ack = ack("20000", "0.010", status="CANCELED", filled=D("0.004"))
+            else:
+                recovered_ack = ack("19500", "0.008", status="PARTIALLY_FILLED", filled=D("0.004"))
+            assert await worker.recover_pending(user_id=admin_user.id, mode="TESTNET") == 1
+            async with get_sessionmaker()() as check:
+                stored = await check.get(Order, order.id)
+                assert stored.filled_quantity == D("0.004")
+                assert stored.quantity == recovered_ack.orig_qty
+                assert stored.price == recovered_ack.price
+                results = list(await check.scalars(select(OrderEvent).where(
+                    OrderEvent.order_id == order.id, OrderEvent.event_type == "AMEND_RESULT",
+                )))
+                assert len(results) == 1 and results[0].payload["request_id"] == payload["request_id"]
+            calls_before_replay = len(calls)
     replay = await client.post(path, headers=auth_headers, json=payload)
     assert replay.status_code == 200
     assert calls.count("modify") == 1
-    if scenario == "filled_during_amend":
+    if scenario.startswith("restart_"):
+        assert len(calls) == calls_before_replay
+    if scenario in {"filled_during_amend", "restart_terminal"}:
         assert replay.json()["outcome"] == "TERMINAL"
-        assert replay.json()["order"]["status"] == "FILLED"
+        assert replay.json()["order"]["status"] == ("FILLED" if scenario == "filled_during_amend" else "CANCELED")
     else:
         assert replay.json()["outcome"] == "APPLIED"
         assert D(replay.json()["order"]["price"]) == D("19500")
