@@ -31,7 +31,8 @@ from aion.models import (
 )
 from aion.models.base import utcnow
 from aion.schemas.common import AionModel, Money
-from aion.services.live_trading import close_live_position, resolve_live_client
+from aion.services.live_trading import resolve_live_client
+from aion.services.trading_tools import close_position as close_owned_position
 
 router = APIRouter(prefix="/autopilot", tags=["autopilot"])
 
@@ -343,26 +344,17 @@ async def close_position(
     request: Request,
 ) -> dict[str, object]:
     """Close one live position immediately at market."""
-    position = await db.get(LivePosition, position_id)
-    if position is None or position.user_id != user.id:
-        raise AppError(ErrorCode.NOT_FOUND, "持仓不存在。")
-    if position.status != "OPEN":
-        raise AppError(ErrorCode.CONFLICT, "该持仓已平仓。")
-    mode = position.mode
-    await db.commit()
-
-    from aion.core.db import get_sessionmaker
-
-    closed = await close_live_position(
-        get_sessionmaker(), settings, position_id, reason="MANUAL", force=True
+    position, closed = await close_owned_position(
+        db, settings, user_id=user.id, position_id=position_id, allow_operator_fallback=user.is_admin,
     )
     await record_audit(
         db,
         actor=user.username,
         action="autopilot.position.close",
         target=str(position_id),
-        after={"symbol": position.symbol, "mode": mode, "closed": closed},
+        after={"symbol": position.symbol, "mode": position.mode, "closed": closed},
         request=request,
+        ok=closed,
     )
     await db.commit()
     if not closed:

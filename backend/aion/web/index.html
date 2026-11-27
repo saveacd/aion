@@ -588,8 +588,9 @@ async function closeLive(id, symbol) {
   if (!confirm(`确认立即市价平仓 ${symbol}？`)) return;
   try {
     await api("/autopilot/positions/" + id + "/close", { method: "POST" });
-    toast("平仓已提交"); loadHome();
+    toast("已确认平仓");
   } catch (e) { toast(e.message); }
+  finally { if (S.tab === "autopilot") loadAutopilot(); else loadHome(); }
 }
 async function toggleControl(action, enabled) {
   try {

@@ -88,11 +88,11 @@ class AutopilotViewModel(container: AppContainer) : BaseViewModel(container) {
             message.value = null
             when (val result = container.repository.closeLivePosition(id)) {
                 is dev.aion.app.data.ApiResult.Success -> {
-                    message.value = "已提交平仓"
-                    refresh()
+                    message.value = "已确认平仓"
                 }
                 is dev.aion.app.data.ApiResult.Failure -> message.value = result.userMessage()
             }
+            refresh()
         }
     }
 }

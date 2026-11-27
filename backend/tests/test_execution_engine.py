@@ -11,6 +11,7 @@ import asyncio
 import datetime as dt
 import uuid
 from decimal import Decimal
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -25,6 +26,7 @@ from aion.execution.engine import (
     RiskNotApproved,
     build_client_order_id,
 )
+from aion.models.autopilot import LivePosition, TradeOutcome
 from aion.models.trading import Fill, Order, OrderEvent, RiskDecision, TradeIntent
 
 D = Decimal
@@ -353,6 +355,101 @@ def test_cancel_timeout_marks_unknown() -> None:
 
     assert result.status == "UNKNOWN"
     assert len(engine.recovery_queue) == 1
+
+
+@pytest.mark.asyncio(loop_scope="session")
+@pytest.mark.parametrize("result", ["filled", "partial", "unconfirmed", "opposite_side", "no_fill_evidence"])
+async def test_close_api_keeps_protection_unless_exit_is_confirmed(
+    client, auth_headers, admin_user, db_session, monkeypatch, result,
+) -> None:
+    from aion.services import live_trading
+
+    broker = FakeBroker()
+    operations = []
+
+    async def positions(**kwargs):
+        if result == "no_fill_evidence":
+            return []
+        quantity = D("-0.02") if result == "opposite_side" else D("0.02")
+        return [SimpleNamespace(symbol="BTCUSDT", position_side="BOTH", quantity=quantity,
+                                abs_quantity=abs(quantity))]
+
+    async def new_order(**kwargs):
+        operations.append("submit")
+        assert kwargs["quantity"] == D("0.01")
+        assert kwargs["reduce_only"] is True and kwargs["side"] == "SELL"
+        return OrderAck(
+            symbol="BTCUSDT", side="SELL", order_type="MARKET",
+            client_order_id=kwargs["client_order_id"], order_id="exit-1",
+            status={"filled": "FILLED", "partial": "PARTIALLY_FILLED"}.get(result, "NEW"),
+            avg_price=D("20010") if result in {"filled", "partial"} else D("0"),
+            executed_qty={"filled": D("0.01"), "partial": D("0.004")}.get(result, D("0")),
+        )
+
+    async def query_order(**kwargs):
+        if result == "partial" and kwargs.get("order_id") == "exit-1":
+            return OrderAck(
+                symbol="BTCUSDT", side="SELL", order_type="MARKET", order_id="exit-1",
+                status="PARTIALLY_FILLED", avg_price=D("20010"), executed_qty=D("0.004"),
+            )
+        return broker._default_ack()
+
+    async def cancel_order(**kwargs):
+        operations.append(kwargs["order_id"])
+        return broker._default_ack("CANCELED")
+
+    async def no_trades(**kwargs):
+        return []
+
+    async def aclose():
+        pass
+
+    async def resolve(*args, **kwargs):
+        return broker
+
+    for name, implementation in [
+        ("positions", positions), ("new_order", new_order), ("cancel_order", cancel_order),
+        ("query_order", query_order), ("user_trades", no_trades), ("aclose", aclose),
+    ]:
+        monkeypatch.setattr(broker, name, implementation, raising=False)
+    monkeypatch.setattr(live_trading, "resolve_live_client", resolve)
+    position = LivePosition(
+        id=uuid.uuid4(),
+        user_id=admin_user.id, mode="TESTNET", symbol="BTCUSDT", position_side="LONG",
+        quantity=D("0.01"), entry_price=D("20000"), protection_status="ACTIVE",
+        stop_loss=D("19000") if result == "partial" else None,
+        sl_order_id="stop-1", tp_order_id="take-1",
+    )
+    if result == "partial":
+        broker.open_orders_result = [OrderAck(
+            symbol="BTCUSDT", side="SELL", order_type="STOP_MARKET", order_id="stop-1",
+            client_order_id=f"aion-sl-{position.id.hex[:20]}", status="NEW",
+        )]
+    db_session.add(position)
+    await db_session.commit()
+    response = await client.post(
+        f"/api/v1/autopilot/positions/{position.id}/close", headers=auth_headers,
+    )
+    await db_session.refresh(position)
+    outcomes = list(await db_session.scalars(select(TradeOutcome)))
+    if result == "filled":
+        assert response.status_code == 200 and response.json()["closed"] is True
+        assert operations == ["submit", "stop-1", "take-1"]
+        assert position.status == "CLOSED"
+        assert len(outcomes) == 1 and outcomes[0].exit_price == D("20010")
+    elif result == "partial":
+        assert response.status_code == 503 and operations == ["submit"]
+        assert position.status == "OPEN" and position.quantity == D("0.006")
+        assert position.sl_order_id == "stop-1"
+        exit_order = await db_session.scalar(select(Order).where(Order.exchange_order_id == "exit-1"))
+        assert exit_order.status == "PARTIALLY_FILLED"
+        assert exit_order.quantity == D("0.01") and exit_order.filled_quantity == D("0.004")
+        assert outcomes == []
+    else:
+        assert response.status_code == 503
+        assert operations == (["submit"] if result == "unconfirmed" else [])
+        assert position.status == "OPEN" and position.protection_status == "ACTIVE"
+        assert outcomes == []
 
 
 @pytest.mark.asyncio(loop_scope="session")

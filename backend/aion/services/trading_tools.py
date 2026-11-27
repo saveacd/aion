@@ -6,16 +6,19 @@ import datetime as dt
 import uuid
 from decimal import Decimal
 
+from redis.exceptions import RedisError
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from aion.core.config import Settings, TradingMode
 from aion.core.db import get_sessionmaker
 from aion.core.errors import AppError, ErrorCode
+from aion.exchange.errors import ExchangeError
 from aion.execution.engine import ExecutionEngine, ExecutionError
 from aion.execution.reconcile import LIVE_ORDER_STATUSES
 from aion.execution.state import TERMINAL_STATES
 from aion.models.account import AccountSnapshot, PositionSnapshot, TradingControlState
+from aion.models.autopilot import LivePosition
 from aion.models.base import utcnow
 from aion.models.market import MarketSnapshot
 from aion.models.trading import Fill, Order, OrderEvent, RiskDecision, TradeIntent
@@ -31,7 +34,12 @@ from aion.schemas.trading import (
     PositionOut,
     RiskStateOut,
 )
-from aion.services.live_trading import LIVE_MODES, execute_live_entry, resolve_live_client
+from aion.services.live_trading import (
+    LIVE_MODES,
+    close_live_position,
+    execute_live_entry,
+    resolve_live_client,
+)
 from aion.services.market_stream import latest_price, recent_market_events
 
 
@@ -321,3 +329,23 @@ async def get_risk_state(
         exchange_connected=snapshot["exchange_connected"],
         reason_codes=reason_codes,
     )
+
+async def close_position(
+    db: AsyncSession, settings: Settings, *, user_id: uuid.UUID, position_id: uuid.UUID,
+    allow_operator_fallback: bool = False,
+) -> tuple[LivePosition, bool]:
+    """Request a full exit of an owned managed position using the existing executor."""
+    position = await db.get(LivePosition, position_id)
+    if position is None or position.user_id != user_id or position.mode not in LIVE_MODES:
+        raise AppError(ErrorCode.NOT_FOUND, "持仓不存在。")
+    if position.status != "OPEN":
+        raise AppError(ErrorCode.CONFLICT, "该持仓已平仓。")
+
+    await db.commit()
+    try:
+        closed = await close_live_position(
+            get_sessionmaker(), settings, position_id, allow_operator_fallback=allow_operator_fallback,
+        )
+    except (ExchangeError, RedisError):
+        closed = False
+    return position, closed
