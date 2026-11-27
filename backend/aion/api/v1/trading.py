@@ -10,7 +10,6 @@ from __future__ import annotations
 import datetime as dt
 import uuid
 from collections.abc import Awaitable, Callable
-from decimal import Decimal as D
 from typing import Annotated, Any
 
 from fastapi import APIRouter, Query, Request
@@ -26,13 +25,16 @@ from aion.api.deps import (
     record_system_event,
     scope_to_user,
 )
+from aion.core.db import get_sessionmaker
 from aion.core.errors import AppError, ErrorCode
-from aion.exchange.errors import BinanceAPIError, ExchangeNetworkError, ExchangeTimeout
+from aion.execution.engine import ExecutionEngine, ExecutionError
+from aion.execution.state import TERMINAL_STATES, OrderState
 from aion.models.base import utcnow
 from aion.models.trading import Fill, Order, OrderEvent, RiskDecision, TradeIntent
 from aion.schemas.common import AionModel
 from aion.schemas.trading import (
     CancelOrderRequest,
+    CancelOrderResult,
     FillOut,
     IntentResult,
     OrderDetail,
@@ -338,7 +340,7 @@ async def list_fills(
     )
 
 
-@router.post("/orders/{order_id}/cancel", status_code=202)
+@router.post("/orders/{order_id}/cancel", status_code=202, response_model=CancelOrderResult)
 async def cancel_order(
     order_id: uuid.UUID,
     payload: CancelOrderRequest,
@@ -346,87 +348,44 @@ async def cancel_order(
     db: DbSession,
     settings: SettingsDep,
     user: CurrentUser,
-) -> dict[str, Any]:
-    order = await db.get(Order, order_id)
-    if order is None:
+) -> CancelOrderResult:
+    order = await db.get(Order, order_id, with_for_update=True)
+    if order is None or order.user_id != user.id:
         raise AppError(ErrorCode.NOT_FOUND, "Order not found.")
-    assert_owner(user, order.user_id, "Order not found.")
 
     if order.mode == "PAPER":
         raise AppError(ErrorCode.CONFLICT, "模拟盘订单会立即成交，没有可撤销的挂单。")
-    if order.status in ("FILLED", "CANCELED", "REJECTED", "EXPIRED"):
-        raise AppError(ErrorCode.CONFLICT, f"订单已是终态（{order.status}），无法撤单。")
 
-    from aion.services.live_trading import resolve_live_client
+    if order.status not in TERMINAL_STATES:
+        from aion.services.live_trading import resolve_live_client
 
-    client = await resolve_live_client(db, settings, user.id, order.mode)
-    if client is None:
-        raise _upstream_unavailable("未找到可用交易所 API Key，撤单未提交。")
-    try:
-        await client.cancel_order(
-            symbol=order.symbol,
-            order_id=order.exchange_order_id,
-            client_order_id=None if order.exchange_order_id else order.client_order_id,
-        )
-        # Cancel-vs-fill race: the cancel may arrive after the order already
-        # filled. Always take the exchange's FINAL status as truth instead of
-        # blindly marking CANCELED locally (audit BUG-16).
-        final_status = "CANCELED"
-        final_raw: dict[str, Any] = {}
+        client = await resolve_live_client(db, settings, user.id, order.mode)
+        if client is None:
+            raise _upstream_unavailable("未找到可用交易所 API Key，撤单未提交。")
         try:
-            ack = await client.query_order(
-                symbol=order.symbol,
-                order_id=order.exchange_order_id,
-                client_order_id=None if order.exchange_order_id else order.client_order_id,
-            )
-            final_raw = ack.raw
-            from aion.execution.state import from_exchange_status
+            await ExecutionEngine(client, get_sessionmaker()).cancel_in_session(db, order)
+        except ExecutionError as exc:
+            raise AppError(ErrorCode.CONFLICT, str(exc)) from exc
+        finally:
+            await client.aclose()
 
-            mapped = from_exchange_status(ack.status).value
-            if mapped != "UNKNOWN":
-                final_status = mapped
-            if D(ack.executed_qty) > 0:
-                order.filled_quantity = ack.executed_qty
-            if ack.avg_price:
-                order.avg_fill_price = ack.avg_price
-        except (BinanceAPIError, ExchangeNetworkError, ExchangeTimeout):
-            pass  # keep CANCELED as the assumed status when verification fails
-    except Exception as exc:  # noqa: BLE001 - surface the exchange reason
-        await record_audit(
-            db,
-            actor=user.username,
-            action="trading.order.cancel_failed",
-            target=str(order_id),
-            after={"reason": payload.reason, "error": type(exc).__name__},
-            request=request,
-            ok=False,
-        )
-        await db.commit()
-        raise AppError(ErrorCode.UPSTREAM_UNAVAILABLE, f"交易所撤单失败：{exc}") from exc
-    finally:
-        await client.aclose()
-
-    previous = order.status
-    order.status = final_status
-    order.terminal_at = utcnow()
-    if not order.last_exchange_response:
-        order.last_exchange_response = {"raw": final_raw} if final_raw else None
-    db.add(
-        OrderEvent(
-            order_id=order.id,
-            event_type=final_status,
-            from_status=previous,
-            to_status=final_status,
-            payload={"reason": payload.reason, "source": "api", "raw": final_raw},
-        )
-    )
+    canceled = order.status == OrderState.CANCELED
     await record_audit(
         db,
         actor=user.username,
-        action="trading.order.canceled",
+        action="trading.order.cancel_result",
         target=str(order_id),
-        after={"reason": payload.reason},
+        after={"reason": payload.reason, "status": order.status, "canceled": canceled},
         request=request,
+        ok=canceled,
     )
     await db.commit()
-    return {"canceled": True, "order_id": str(order_id)}
+    return CancelOrderResult(
+        canceled=canceled,
+        order_id=order.id,
+        client_order_id=order.client_order_id,
+        exchange_order_id=order.exchange_order_id,
+        status=order.status,
+        filled_quantity=order.filled_quantity,
+        remaining_quantity=max(order.quantity - order.filled_quantity, 0),
+    )

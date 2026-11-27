@@ -109,6 +109,9 @@ class AionRepository(
     suspend fun orders(limit: Int = 100): ApiResult<OrdersResponse> =
         safe { api.api().orders(limit = limit) }
 
+    suspend fun cancelOrder(id: String): ApiResult<CancelOrderResultDto> =
+        safe { api.api().cancelOrder(id, JsonObject(emptyMap())) }
+
     suspend fun intents(limit: Int = 50): ApiResult<IntentsResponse> =
         safe { api.api().intents(limit) }
 

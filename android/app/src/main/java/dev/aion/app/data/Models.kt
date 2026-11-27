@@ -393,6 +393,13 @@ data class OrderDto(
 )
 
 @Serializable
+data class CancelOrderResultDto(
+    val canceled: Boolean = false,
+    val status: String? = null,
+    @SerialName("filled_quantity") val filledQuantity: String? = null,
+)
+
+@Serializable
 data class FillDto(
     val id: String? = null,
     @SerialName("exchange_trade_id") val exchangeTradeId: String? = null,

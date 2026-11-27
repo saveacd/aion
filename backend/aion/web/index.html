@@ -888,9 +888,32 @@ async function loadTrade() {
           <span class="status ${esc(o.status)}">${esc(o.status)}</span></div>
         <div class="li-sub">${esc(o.order_type)} · 数量 ${n(o.quantity, 4)} · 成交 ${n(o.filled_quantity, 4)} @ ${n(o.avg_fill_price, 2)}</div>
         <div class="li-sub">${dt(o.created_at)} · ${esc(o.mode)}${o.error_code ? " · " + esc(o.error_code) : ""}</div>
+        ${["TESTNET", "MAINNET"].includes(o.mode) && o.purpose === "ENTRY" &&
+          ["ACKNOWLEDGED", "PARTIALLY_FILLED", "SUBMITTED"].includes(o.status)
+          ? `<button type="button" class="btn small secondary" data-cancel-order="${esc(o.id)}">撤销委托</button>` : ""}
       </div>`).join("") : '<div class="mutedbox">暂无订单</div>';
+    $("t-orders").querySelectorAll("[data-cancel-order]").forEach(button => {
+      button.addEventListener("click", () => cancelTradeOrder(button));
+    });
   } catch (e) {
     $("t-orders").innerHTML = `<div class="mutedbox">加载失败：${esc(e.message)}</div>`;
+  }
+}
+async function cancelTradeOrder(button) {
+  if (!confirm("撤销尚未成交的委托？已成交部分会保留。")) return;
+  button.disabled = true;
+  try {
+    const result = await api(`/trading/orders/${encodeURIComponent(button.dataset.cancelOrder)}/cancel`, {
+      method: "POST", body: "{}"
+    });
+    if (result.canceled) toast(`已撤单 · 已成交 ${n(result.filled_quantity, 6)}`);
+    else if (result.status === "FILLED") toast("订单已成交");
+    else if (result.status === "UNKNOWN") toast("撤单结果待确认，请查看订单状态");
+    else toast(`订单状态：${result.status || "待刷新"}`);
+  } catch (e) {
+    toast(e.message);
+  } finally {
+    await loadTrade();
   }
 }
 async function submitIntent() {

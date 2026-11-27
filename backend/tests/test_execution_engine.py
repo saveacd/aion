@@ -14,6 +14,7 @@ from decimal import Decimal
 from typing import Any
 
 import pytest
+from sqlalchemy import select
 
 from aion.exchange.errors import BinanceAPIError, ExchangeTimeout
 from aion.exchange.orders import OrderAck
@@ -352,6 +353,76 @@ def test_cancel_timeout_marks_unknown() -> None:
 
     assert result.status == "UNKNOWN"
     assert len(engine.recovery_queue) == 1
+
+
+@pytest.mark.asyncio(loop_scope="session")
+@pytest.mark.parametrize("exchange_status", ["FILLED", "CANCELED", None])
+async def test_cancel_api_reports_and_persists_exchange_outcome(
+    client, auth_headers, admin_user, db_session, monkeypatch, exchange_status
+) -> None:
+    from aion.services import live_trading
+
+    broker = FakeBroker()
+    broker.cancel_error = ExchangeTimeout("cancel timeout")
+    if exchange_status is None:
+        broker.query_error = ExchangeTimeout("lookup timeout")
+    else:
+        broker.query_ack = OrderAck(
+            symbol="BTCUSDT",
+            status=exchange_status,
+            side="BUY",
+            order_type="LIMIT",
+            executed_qty=D("0.01") if exchange_status == "FILLED" else D("0.004"),
+        )
+
+    async def resolve_client(*args, **kwargs):
+        return broker
+
+    async def close_client() -> None:
+        pass
+
+    monkeypatch.setattr(broker, "aclose", close_client, raising=False)
+    monkeypatch.setattr(live_trading, "resolve_live_client", resolve_client)
+    order = Order(
+        user_id=admin_user.id,
+        client_order_id="api-cancel-entry",
+        exchange_order_id="9001",
+        symbol="BTCUSDT",
+        side="BUY",
+        position_side="LONG",
+        order_type="LIMIT",
+        status="ACKNOWLEDGED",
+        quantity=D("0.01"),
+        mode="TESTNET",
+    )
+    db_session.add(order)
+    await db_session.commit()
+    path = f"/api/v1/trading/orders/{order.id}/cancel"
+
+    first = await client.post(path, json={}, headers=auth_headers)
+    replay = await client.post(path, json={}, headers=auth_headers)
+
+    expected = exchange_status or "UNKNOWN"
+    assert first.status_code == replay.status_code == 202
+    actual, repeated = first.json(), replay.json()
+    for field in ("filled_quantity", "remaining_quantity"):
+        assert D(actual.pop(field)) == D(repeated.pop(field))
+    assert actual == repeated
+    assert actual["status"] == expected
+    assert actual["canceled"] is (expected == "CANCELED")
+    assert D(first.json()["remaining_quantity"]) == (
+        D("0") if expected == "FILLED" else D("0.006") if expected == "CANCELED" else D("0.01")
+    )
+    assert broker.cancel_calls == 1
+    assert broker.query_calls == (2 if expected == "UNKNOWN" else 1)
+    await db_session.refresh(order)
+    assert order.status == expected
+    assert (order.terminal_at is None) is (expected == "UNKNOWN")
+    events = (await db_session.scalars(
+        select(OrderEvent).where(OrderEvent.order_id == order.id)
+    )).all()
+    assert sum(event.event_type == "CANCEL_REQUEST" for event in events) == 1
+    assert any(event.to_status == expected for event in events)
 
 
 def test_timeout_over_http_is_one_post_and_one_get() -> None:

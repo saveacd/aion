@@ -8,7 +8,9 @@
 
 AION（Autonomous Intelligence & Optimization Network）将多智能体市场分析、量化因子验证和独立风控接入交易工作流。项目包含 FastAPI 后端、Web 控制台、原生 Kotlin/Jetpack Compose Android 客户端和 Docker Compose 部署配置。
 
-[AION 官网](https://aion-official.firmbrass33.chatgpt.site) · [Android 客户端文档](android/README.md)
+[AION 官网源码](backend/aion/web/site/) · [Android 客户端文档](android/README.md)
+
+本分支在 v2.16.0 基线上推进 3.0。[查看开发进度与验收记录](docs/3.0-progress.md)
 
 ![Python](https://img.shields.io/badge/Python-3.12-3776AB?logo=python&logoColor=white)
 ![FastAPI](https://img.shields.io/badge/FastAPI-0.165-009688?logo=fastapi&logoColor=white)

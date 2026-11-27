@@ -55,6 +55,12 @@ interface AionApi {
         @Query("limit") limit: Int = 100,
     ): OrdersResponse
 
+    @POST("api/v1/trading/orders/{id}/cancel")
+    suspend fun cancelOrder(
+        @Path("id") id: String,
+        @Body body: JsonObject,
+    ): CancelOrderResultDto
+
     @GET("api/v1/trading/intents")
     suspend fun intents(@Query("limit") limit: Int = 50): IntentsResponse
 

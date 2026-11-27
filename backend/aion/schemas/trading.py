@@ -207,6 +207,16 @@ class CancelOrderRequest(AionModel):
     reason: str | None = Field(default=None, max_length=200)
 
 
+class CancelOrderResult(AionModel):
+    canceled: bool
+    order_id: uuid.UUID
+    client_order_id: str
+    exchange_order_id: str | None
+    status: str
+    filled_quantity: Qty
+    remaining_quantity: Qty
+
+
 class SetProtectionRequest(AionModel):
     symbol: str = Field(min_length=3, max_length=32)
     position_side: PositionSide

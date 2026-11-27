@@ -394,71 +394,63 @@ class ExecutionEngine:
     # -------------------------------------------------------------- cancel
     async def cancel(self, order: Order) -> Order:
         async with self._session_factory() as session:
-            current = _state_of(order)
-            if current in TERMINAL_STATES:
-                return order
-
-            await self._transition(session, order, OrderState.CANCEL_PENDING, "CANCEL_REQUEST")
-            await session.flush()
-
-            try:
-                ack = await self._client.cancel_order(
-                    symbol=order.symbol,
-                    order_id=order.exchange_order_id,
-                    client_order_id=order.client_order_id,
-                )
-            except BinanceAPIError as exc:
-                if exc.code in (-2011, -2013):
-                    # Race: the order was already gone. Resolve from the exchange.
-                    return await self._resolve_cancel_race(session, order)
-                await self._mark_unknown(session, order, f"CANCEL_FAILED:{exc.code}")
-                await session.commit()
-                return order
-            except (ExchangeTimeout, ExchangeNetworkError):
-                await self._mark_unknown(session, order, "CANCEL_TIMEOUT")
-                await session.commit()
-                return order
-
-            mapped = from_exchange_status(getattr(ack, "status", None), fallback=OrderState.CANCELED)
-            if mapped in (OrderState.FILLED, OrderState.PARTIALLY_FILLED):
-                await self._apply_ack(session, order, ack, event_type="CANCEL_ACK")
-                if _state_of(order) is OrderState.PARTIALLY_FILLED:
-                    await self._transition(session, order, OrderState.CANCELED, "CANCEL_CONFIRMED")
-            else:
-                self._absorb_ack(order, ack)
-                target = OrderState.EXPIRED if mapped is OrderState.EXPIRED else OrderState.CANCELED
-                await self._transition(session, order, target, "CANCEL_CONFIRMED")
+            if isinstance(session, AsyncSession):
+                session.add(order)
+                await session.refresh(order, with_for_update=True)
+            await self.cancel_in_session(session, order)
             await session.commit()
             return order
 
-    async def _resolve_cancel_race(self, session: Any, order: Order) -> Order:
+    async def cancel_in_session(self, session: Any, order: Order) -> None:
+        """Cancel a locked order and persist exchange evidence with the caller's audit."""
+        current = _state_of(order)
+        if current in TERMINAL_STATES:
+            return
+        if current in (OrderState.UNKNOWN, OrderState.CANCEL_PENDING):
+            await self._confirm_cancel(session, order, "CANCEL_RECHECK")
+            return
+        if not can_transition(current, OrderState.CANCEL_PENDING):
+            raise ExecutionError(f"cannot cancel order in state {current.value}")
+
+        await self._transition(session, order, OrderState.CANCEL_PENDING, "CANCEL_REQUEST")
+        await session.flush()
+        try:
+            ack = await self._client.cancel_order(
+                symbol=order.symbol,
+                order_id=order.exchange_order_id,
+                client_order_id=None if order.exchange_order_id else order.client_order_id,
+            )
+        except BinanceAPIError as exc:
+            await self._confirm_cancel(session, order, f"CANCEL_FAILED:{exc.code}")
+            return
+        except (ExchangeTimeout, ExchangeNetworkError):
+            await self._confirm_cancel(session, order, "CANCEL_TIMEOUT")
+            return
+
+        if not await self._apply_cancel_evidence(session, order, ack, "CANCEL_ACK"):
+            await self._confirm_cancel(session, order, "CANCEL_ACK_NONTERMINAL")
+
+    async def _confirm_cancel(self, session: Any, order: Order, reason: str) -> None:
         try:
             ack = await self._client.query_order(
                 symbol=order.symbol, client_order_id=order.client_order_id
             )
-        except BinanceAPIError as exc:
-            if exc.code in (-2011, -2013):
-                # Exchange has no record and the cancel was refused: nothing is live.
-                await self._transition(session, order, OrderState.CANCELED, "CANCEL_CONFIRMED")
-                await session.commit()
-                return order
-            await self._mark_unknown(session, order, f"CANCEL_RACE:{exc.code}")
-            await session.commit()
-            return order
-        except (ExchangeTimeout, ExchangeNetworkError):
-            await self._mark_unknown(session, order, "CANCEL_RACE_QUERY_UNAVAILABLE")
-            await session.commit()
-            return order
+        except (BinanceAPIError, ExchangeTimeout, ExchangeNetworkError):
+            await self._mark_unknown(session, order, reason)
+            return
 
-        mapped = from_exchange_status(getattr(ack, "status", None), fallback=OrderState.UNKNOWN)
-        if mapped is OrderState.ACKNOWLEDGED:
-            # The order is still live at the exchange; the cancel did not take.
-            self._absorb_ack(order, ack)
-            await self._mark_unknown(session, order, "CANCEL_RACE_STILL_LIVE")
-        else:
-            await self._apply_ack(session, order, ack, event_type="CANCEL_RACE_ACK")
-        await session.commit()
-        return order
+        if not await self._apply_cancel_evidence(session, order, ack, "CANCEL_QUERY"):
+            await self._mark_unknown(session, order, reason)
+
+    async def _apply_cancel_evidence(
+        self, session: Any, order: Order, ack: Any, event_type: str
+    ) -> bool:
+        self._absorb_ack(order, ack)
+        target = from_exchange_status(getattr(ack, "status", None))
+        if target not in TERMINAL_STATES or not can_transition(_state_of(order), target):
+            return False
+        await self._transition(session, order, target, event_type)
+        return True
 
     # -------------------------------------------------------- protection
     async def verify_protection(

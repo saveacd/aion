@@ -15,14 +15,18 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.ReceiptLong
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -30,7 +34,9 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.viewModelScope
 import dev.aion.app.AppContainer
+import dev.aion.app.data.ApiResult
 import dev.aion.app.data.FillDto
 import dev.aion.app.data.FillsResponse
 import dev.aion.app.data.Loadable
@@ -56,12 +62,15 @@ import dev.aion.app.ui.statusColor
 import dev.aion.app.ui.theme.AionColors
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.launch
 import java.util.Locale
 
 class OrdersViewModel(container: AppContainer) : BaseViewModel(container) {
 
     val orders = MutableStateFlow(Loadable<OrdersResponse>())
     val fills = MutableStateFlow(Loadable<FillsResponse>())
+    val cancelPending = MutableStateFlow(false)
+    val cancelMessage = MutableStateFlow<String?>(null)
 
     init {
         refresh()
@@ -70,6 +79,29 @@ class OrdersViewModel(container: AppContainer) : BaseViewModel(container) {
     fun refresh() {
         load(orders) { container.repository.orders(100) }
         load(fills) { container.repository.fills(100) }
+    }
+
+    fun cancel(id: String) {
+        if (cancelPending.value) return
+        cancelPending.value = true
+        cancelMessage.value = null
+        viewModelScope.launch {
+            try {
+                cancelMessage.value = when (val result = container.repository.cancelOrder(id)) {
+                    is ApiResult.Success -> when {
+                        result.data.canceled -> "已撤单 · 已成交 ${fmtNum(result.data.filledQuantity, 6)}"
+                        result.data.status == "FILLED" -> "订单已成交"
+                        result.data.status == "UNKNOWN" -> "撤单结果待确认，请查看订单状态"
+                        result.data.status == null -> "撤单结果已返回，请查看订单状态"
+                        else -> "订单状态：${result.data.status}"
+                    }
+                    is ApiResult.Failure -> result.userMessage()
+                }
+                refresh()
+            } finally {
+                cancelPending.value = false
+            }
+        }
     }
 }
 
@@ -82,7 +114,27 @@ fun OrdersScreen(container: AppContainer) {
     val vm: OrdersViewModel = aionViewModel(container) { OrdersViewModel(it) }
     val ordersState by vm.orders.collectAsState()
     val fillsState by vm.fills.collectAsState()
+    val cancelPending by vm.cancelPending.collectAsState()
+    val cancelMessage by vm.cancelMessage.collectAsState()
     var tab by rememberSaveable { mutableIntStateOf(0) }
+    var orderToCancel by remember { mutableStateOf<OrderDto?>(null) }
+
+    orderToCancel?.let { order ->
+        AlertDialog(
+            onDismissRequest = { orderToCancel = null },
+            title = { Text("确认撤单") },
+            text = { Text("${order.symbol} ${order.side} · ${order.mode}。已成交部分会保留。") },
+            confirmButton = {
+                TextButton(onClick = {
+                    orderToCancel = null
+                    order.id?.let(vm::cancel)
+                }) { Text("确认") }
+            },
+            dismissButton = {
+                TextButton(onClick = { orderToCancel = null }) { Text("返回") }
+            },
+        )
+    }
 
     GlobalRefreshEffect(container) { vm.refresh() }
     LaunchedEffect(Unit) {
@@ -111,6 +163,7 @@ fun OrdersScreen(container: AppContainer) {
                 onSelect = { tab = it },
             )
         }
+        cancelMessage?.let { message -> item { Text(message) } }
 
         when (tab) {
             0 -> {
@@ -130,7 +183,14 @@ fun OrdersScreen(container: AppContainer) {
                     if (ordersState.error != null) {
                         item { ErrorBanner(ordersState.error ?: "", vm::refresh) }
                     }
-                    items(current, key = { orderKey(it) }) { OrderCard(it) }
+                    items(current, key = { orderKey(it) }) { order ->
+                        val canCancel = order.id != null && order.mode in setOf("TESTNET", "MAINNET") &&
+                            order.purpose == "ENTRY" &&
+                            order.status in setOf("ACKNOWLEDGED", "PARTIALLY_FILLED", "SUBMITTED")
+                        OrderCard(order, onCancel = if (canCancel && !cancelPending) {
+                            { orderToCancel = order }
+                        } else null)
+                    }
                 }
             }
 
@@ -204,7 +264,7 @@ private fun OrdersPlaceholder(error: String?, onRetry: () -> Unit) {
 }
 
 @Composable
-private fun OrderCard(order: OrderDto) {
+private fun OrderCard(order: OrderDto, onCancel: (() -> Unit)? = null) {
     AionCard {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Column(modifier = Modifier.weight(1f)) {
@@ -260,6 +320,9 @@ private fun OrderCard(order: OrderDto) {
                 style = MaterialTheme.typography.labelSmall,
                 color = AionColors.Muted,
             )
+        }
+        if (onCancel != null) {
+            TextButton(onClick = onCancel) { Text("撤销委托") }
         }
     }
 }
