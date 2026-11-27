@@ -41,7 +41,7 @@ from aion.schemas.trading import (
     TradeIntentOut,
 )
 from aion.services.trading_tools import cancel_order as cancel_account_order
-from aion.services.trading_tools import get_order_status
+from aion.services.trading_tools import get_open_orders, get_order_status
 
 router = APIRouter(prefix="/trading", tags=["trading"])
 
@@ -245,9 +245,17 @@ async def list_orders(
     symbol: Annotated[str | None, Query(max_length=32)] = None,
     status_filter: Annotated[str | None, Query(alias="status", max_length=24)] = None,
     mode: Annotated[str | None, Query(max_length=16)] = None,
+    open_only: bool = False,
     limit: Annotated[int, Query(ge=1, le=200)] = 50,
     offset: Annotated[int, Query(ge=0)] = 0,
 ) -> OrderList:
+    if open_only:
+        if status_filter:
+            raise AppError(ErrorCode.VALIDATION_ERROR, "Use either open_only or status.")
+        items, total = await get_open_orders(
+            db, user_id=user.id, mode=mode or "", symbol=symbol, limit=limit, offset=offset,
+        )
+        return OrderList(items=items, total=total, limit=limit, offset=offset)
     stmt = select(Order)
     count_stmt = select(func.count()).select_from(Order)
     if symbol:

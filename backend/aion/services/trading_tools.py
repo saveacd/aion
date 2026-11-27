@@ -4,17 +4,18 @@ from __future__ import annotations
 
 import uuid
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from aion.core.config import Settings
 from aion.core.db import get_sessionmaker
 from aion.core.errors import AppError, ErrorCode
 from aion.execution.engine import ExecutionEngine, ExecutionError
+from aion.execution.reconcile import LIVE_ORDER_STATUSES
 from aion.execution.state import TERMINAL_STATES
 from aion.models.base import utcnow
 from aion.models.trading import Fill, Order, OrderEvent, RiskDecision, TradeIntent
-from aion.schemas.trading import FillOut, OrderDetail, OrderEventOut
+from aion.schemas.trading import FillOut, OrderDetail, OrderEventOut, OrderOut
 from aion.services.live_trading import LIVE_MODES, execute_live_entry, resolve_live_client
 
 
@@ -102,3 +103,30 @@ async def get_order_status(
     detail.events = [OrderEventOut.model_validate(event) for event in events]
     detail.fills = [FillOut.model_validate(fill) for fill in fills]
     return detail
+
+async def get_open_orders(
+    db: AsyncSession,
+    *,
+    user_id: uuid.UUID,
+    mode: str,
+    symbol: str | None = None,
+    limit: int = 50,
+    offset: int = 0,
+) -> tuple[list[OrderOut], int]:
+    """Return the account's locally tracked exchange orders, including uncertain outcomes."""
+    mode = mode.upper()
+    if mode not in LIVE_MODES:
+        raise AppError(ErrorCode.VALIDATION_ERROR, "Select TESTNET or MAINNET for open orders.")
+    filters = [
+        Order.user_id == user_id,
+        Order.mode == mode,
+        Order.status.in_(LIVE_ORDER_STATUSES),
+    ]
+    if symbol:
+        filters.append(Order.symbol == symbol.upper())
+    total = await db.scalar(select(func.count()).select_from(Order).where(*filters))
+    rows = await db.scalars(
+        select(Order).where(*filters).order_by(Order.created_at.desc(), Order.id)
+        .limit(limit).offset(offset)
+    )
+    return [OrderOut.model_validate(row) for row in rows], int(total or 0)

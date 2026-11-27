@@ -356,6 +356,38 @@ def test_cancel_timeout_marks_unknown() -> None:
 
 
 @pytest.mark.asyncio(loop_scope="session")
+async def test_open_order_tool_limits_account_mode_and_unresolved_status(
+    client, auth_headers, admin_user, trader_user, db_session
+) -> None:
+    rows = [
+        ("uncertain", admin_user.id, "TESTNET", "UNKNOWN"),
+        ("partial", admin_user.id, "TESTNET", "PARTIALLY_FILLED"),
+        ("terminal", admin_user.id, "TESTNET", "CANCELED"),
+        ("another_mode", admin_user.id, "MAINNET", "ACKNOWLEDGED"),
+        ("another_account", trader_user.id, "TESTNET", "ACKNOWLEDGED"),
+        ("not_sent", admin_user.id, "TESTNET", "CREATED"),
+    ]
+    for name, user_id, mode, state in rows:
+        db_session.add(Order(
+            user_id=user_id, client_order_id=name, symbol="BTCUSDT",
+            side="BUY", order_type="LIMIT", quantity=D("0.01"), mode=mode, status=state,
+        ))
+    await db_session.commit()
+
+    url = "/api/v1/trading/orders?open_only=true&mode=TESTNET&symbol=btcusdt&limit=1"
+    seen = set()
+    for offset in range(2):
+        response = await client.get(f"{url}&offset={offset}", headers=auth_headers)
+        assert response.status_code == 200
+        body = response.json()
+        assert body["total"] == 2
+        seen.update(row["status"] for row in body["items"])
+    assert seen == {"UNKNOWN", "PARTIALLY_FILLED"}
+    missing_mode = await client.get("/api/v1/trading/orders?open_only=true", headers=auth_headers)
+    assert missing_mode.status_code == 422
+
+
+@pytest.mark.asyncio(loop_scope="session")
 async def test_order_status_tool_returns_only_owned_ledger_evidence(
     client, auth_headers, db_session, trader_user, login
 ) -> None:
