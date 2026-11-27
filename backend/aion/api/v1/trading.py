@@ -24,10 +24,11 @@ from aion.api.deps import (
     record_system_event,
     scope_to_user,
 )
+from aion.core.config import TradingMode
 from aion.core.errors import AppError, ErrorCode
 from aion.execution.state import OrderState
 from aion.models.base import utcnow
-from aion.models.trading import Fill, Order, RiskDecision, TradeIntent
+from aion.models.trading import Order, RiskDecision, TradeIntent
 from aion.schemas.common import AionModel
 from aion.schemas.trading import (
     CancelOrderRequest,
@@ -41,7 +42,7 @@ from aion.schemas.trading import (
     TradeIntentOut,
 )
 from aion.services.trading_tools import cancel_order as cancel_account_order
-from aion.services.trading_tools import get_open_orders, get_order_status
+from aion.services.trading_tools import get_fills, get_open_orders, get_order_status
 
 router = APIRouter(prefix="/trading", tags=["trading"])
 
@@ -299,32 +300,15 @@ async def list_fills(
     user: CurrentUser,
     symbol: Annotated[str | None, Query(max_length=32)] = None,
     order_id: Annotated[uuid.UUID | None, Query()] = None,
+    mode: TradingMode | None = None,
     limit: Annotated[int, Query(ge=1, le=200)] = 50,
     offset: Annotated[int, Query(ge=0)] = 0,
 ) -> FillList:
-    stmt = select(Fill)
-    count_stmt = select(func.count()).select_from(Fill)
-    if symbol:
-        stmt = stmt.where(Fill.symbol == symbol.upper())
-        count_stmt = count_stmt.where(Fill.symbol == symbol.upper())
-    if order_id:
-        stmt = stmt.where(Fill.order_id == order_id)
-        count_stmt = count_stmt.where(Fill.order_id == order_id)
-    if not user.is_admin:
-        own_orders = select(Order.id).where(Order.user_id == user.id)
-        stmt = stmt.where(Fill.order_id.in_(own_orders))
-        count_stmt = count_stmt.where(Fill.order_id.in_(own_orders))
-
-    total = int((await db.execute(count_stmt)).scalar_one())
-    rows = (
-        await db.execute(stmt.order_by(Fill.traded_at.desc()).limit(limit).offset(offset))
-    ).scalars().all()
-    return FillList(
-        items=[FillOut.model_validate(row) for row in rows],
-        total=total,
-        limit=limit,
-        offset=offset,
+    items, total = await get_fills(
+        db, user_id=user.id, mode=mode, symbol=symbol, order_id=order_id,
+        limit=limit, offset=offset, administrative_read=user.is_admin,
     )
+    return FillList(items=items, total=total, limit=limit, offset=offset)
 
 
 @router.post("/orders/{order_id}/cancel", status_code=202, response_model=CancelOrderResult)

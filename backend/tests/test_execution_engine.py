@@ -424,6 +424,22 @@ async def test_order_status_tool_returns_only_owned_ledger_evidence(
         assert [event["to_status"] for event in detail["events"]] == ["UNKNOWN"]
         assert [fill["exchange_trade_id"] for fill in detail["fills"]] == ["query-fill"]
 
+    fills_url = "/api/v1/trading/fills"
+    scoped = f"{fills_url}?mode=TESTNET&symbol=btcusdt&order_id={order.id}"
+    results = (
+        (scoped, trader_headers, ["query-fill"]),
+        (scoped, auth_headers, []),
+        (f"{fills_url}?mode=MAINNET", trader_headers, []),
+        (fills_url, auth_headers, ["query-fill"]),
+        (f"{scoped}&offset=1", trader_headers, []),
+    )
+    for endpoint, headers, expected in results:
+        response = await client.get(endpoint, headers=headers)
+        assert response.status_code == 200
+        assert [fill["exchange_trade_id"] for fill in response.json()["items"]] == expected
+    invalid = await client.get(f"{fills_url}?mode=OTHER", headers=trader_headers)
+    assert invalid.status_code == 422
+
 
 @pytest.mark.asyncio(loop_scope="session")
 @pytest.mark.parametrize("issue", ["another_account", "another_mode", "wrong_symbol", "expired", "rejected"])

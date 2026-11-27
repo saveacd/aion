@@ -7,7 +7,7 @@ import uuid
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from aion.core.config import Settings
+from aion.core.config import Settings, TradingMode
 from aion.core.db import get_sessionmaker
 from aion.core.errors import AppError, ErrorCode
 from aion.execution.engine import ExecutionEngine, ExecutionError
@@ -81,6 +81,7 @@ async def cancel_order(
         await client.aclose()
     return order
 
+
 async def get_order_status(
     db: AsyncSession,
     *,
@@ -103,6 +104,7 @@ async def get_order_status(
     detail.events = [OrderEventOut.model_validate(event) for event in events]
     detail.fills = [FillOut.model_validate(fill) for fill in fills]
     return detail
+
 
 async def get_open_orders(
     db: AsyncSession,
@@ -130,3 +132,31 @@ async def get_open_orders(
         .limit(limit).offset(offset)
     )
     return [OrderOut.model_validate(row) for row in rows], int(total or 0)
+
+async def get_fills(
+    db: AsyncSession,
+    *,
+    user_id: uuid.UUID,
+    mode: TradingMode | None = None,
+    symbol: str | None = None,
+    order_id: uuid.UUID | None = None,
+    limit: int = 50,
+    offset: int = 0,
+    administrative_read: bool = False,
+) -> tuple[list[FillOut], int]:
+    """Read fills paired with their orders so account and mode cannot be mixed."""
+    filters = []
+    if mode is not None:
+        filters.append(Order.mode == mode.value)
+    if mode is not None or not administrative_read:
+        filters.append(Order.user_id == user_id)
+    if symbol:
+        filters.append(Fill.symbol == symbol.upper())
+    if order_id:
+        filters.append(Fill.order_id == order_id)
+    total = await db.scalar(select(func.count()).select_from(Fill).join(Order).where(*filters))
+    rows = await db.scalars(
+        select(Fill).join(Order).where(*filters).order_by(Fill.traded_at.desc(), Fill.id)
+        .limit(limit).offset(offset)
+    )
+    return [FillOut.model_validate(row) for row in rows], int(total or 0)
