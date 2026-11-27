@@ -462,8 +462,9 @@ fun AutopilotScreen(container: AppContainer) {
                                 Text(
                                     "保护单 ${protectionLabel(p.protectionStatus)} · 数量 ${fmtNum(p.quantity, 6)} · ${formatTime(p.openedAt)}",
                                     style = MaterialTheme.typography.labelSmall,
-                                    color = if (p.protectionStatus == "PROTECTED") AionColors.Green else AionColors.Muted,
+                                    color = if (p.protectionStatus in setOf("ACTIVE", "PROTECTED")) AionColors.Green else AionColors.Muted,
                                 )
+                                p.lastError?.let { Text(it, color = AionColors.Amber) }
                                 Spacer(Modifier.height(6.dp))
                                 OutlinedButton(
                                     onClick = { p.id?.let { vm.close(it) } },
@@ -522,9 +523,11 @@ private fun confidenceLabel(raw: String): String {
 }
 
 private fun protectionLabel(status: String): String = when (status) {
-    "PROTECTED" -> "已挂止盈止损"
+    "ACTIVE", "PROTECTED" -> "保护已确认"
     "PARTIAL" -> "部分保护"
     "PENDING" -> "挂单中"
+    "MISSING" -> "保护单缺失"
+    "UNKNOWN" -> "保护状态待确认"
     "FAILED" -> "保护单异常"
     else -> status
 }

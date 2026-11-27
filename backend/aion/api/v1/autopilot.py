@@ -123,6 +123,7 @@ class LivePositionOut(AionModel):
     leverage: int
     status: str
     protection_status: str
+    last_error: str | None = None
     opened_at: dt.datetime
 
 

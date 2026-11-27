@@ -36,6 +36,7 @@ from aion.exchange.errors import (
     ExchangeNetworkError,
     ExchangeTimeout,
 )
+from aion.exchange.orders import OrderAck
 from aion.exchange.symbols import SymbolRules
 from aion.execution.engine import ExecutionEngine
 from aion.execution.reconcile import reconcile
@@ -175,7 +176,7 @@ async def _place_protective(
     trigger_price: Decimal,
     label: str,
 ) -> str | None:
-    coid = f"aion-{label}-{position.id.hex[:20]}"[:36]
+    coid = f"aion-{label}-{position.id.hex[:20]}-{uuid.uuid4().hex[:6]}"
     try:
         ack = await _with_position_side_fallback(
             client.new_order,
@@ -188,8 +189,22 @@ async def _place_protective(
             working_type="CONTRACT_PRICE",
             client_order_id=coid,
         )
-    except (BinanceAPIError, ExchangeNetworkError, ExchangeTimeout) as exc:
-        logger.warning("protective %s failed for %s: %s", order_type, position.symbol, exc)
+    except (ExchangeNetworkError, ExchangeTimeout):
+        try:
+            ack = await client.query_order(symbol=position.symbol, client_order_id=coid)
+        except (BinanceAPIError, ExchangeNetworkError, ExchangeTimeout) as exc:
+            logger.warning("protective %s confirmation failed for %s: %s", order_type, position.symbol, type(exc).__name__)
+            return None
+    except BinanceAPIError as exc:
+        logger.warning("protective %s refused for %s: %s", order_type, position.symbol, exc.code)
+        return None
+    if (
+        not ack.order_id
+        or not _matches_protection(
+            ack, symbol=position.symbol, position_side=position.position_side,
+            quantity=D(position.quantity), order_types=frozenset({order_type}), trigger_price=trigger_price,
+        )
+    ):
         return None
 
     db.add(
@@ -220,10 +235,34 @@ async def _place_protective(
     return ack.order_id
 
 
+STOP_TYPES = frozenset({"STOP", "STOP_MARKET"})
+TAKE_PROFIT_TYPES = frozenset({"TAKE_PROFIT", "TAKE_PROFIT_MARKET"})
+
+
+def _matches_protection(
+    order: OrderAck,
+    *,
+    symbol: str,
+    position_side: str,
+    quantity: Decimal,
+    order_types: frozenset[str],
+    trigger_price: Decimal | None = None,
+) -> bool:
+    return (
+        order.symbol == symbol
+        and order.order_type.upper() in order_types
+        and order.status.upper() in {"NEW", "PARTIALLY_FILLED"}
+        and order.side.upper() == _exit_side(position_side)
+        and order.position_side in (position_side, "BOTH")
+        and (trigger_price is None or order.stop_price == trigger_price)
+        and (order.close_position or (order.reduce_only and order.remaining_qty >= quantity > D0))
+    )
+
+
 async def ensure_protection(
     client: BinanceFuturesClient, db: AsyncSession, position: LivePosition
 ) -> None:
-    """Make sure the exchange holds both a stop and a take-profit order."""
+    """Verify or restore the two managed protection orders independently."""
     if position.stop_loss is None and position.take_profit is None:
         position.protection_status = "NONE"
         return
@@ -234,55 +273,58 @@ async def ensure_protection(
         position.last_error = f"保护单查询失败：{exc.__class__.__name__}"
         return
 
-    # Compare against BOTH id kinds: sl_order_id/tp_order_id store the
-    # exchange order id, while client_order_id is a different string
-    # (audit BUG-06 — mixing them made existing protection look missing).
-    active = {
-        str(o.client_order_id or "")
-        for o in open_orders
-    } | {str(o.order_id) for o in open_orders if o.order_id}
-    sl_id = position.sl_order_id if position.sl_order_id in active else None
-    tp_id = position.tp_order_id if position.tp_order_id in active else None
-
-    if position.stop_loss is not None and not any(
-        (o.client_order_id or "").startswith(f"aion-sl-{position.id.hex[:20]}")
-        and str(o.order_type).upper() in {"STOP", "STOP_MARKET", "TAKE_PROFIT", "TAKE_PROFIT_MARKET"}
-        for o in open_orders
+    expected = 0
+    confirmed = 0
+    invalid = []
+    for label, configured, stored_id, order_types, placement_type in (
+        ("sl", position.stop_loss, position.sl_order_id, STOP_TYPES, "STOP_MARKET"),
+        ("tp", position.take_profit, position.tp_order_id, TAKE_PROFIT_TYPES, "TAKE_PROFIT_MARKET"),
     ):
-        sl_id = await _place_protective(
-            client,
-            db,
-            position,
-            order_type="STOP_MARKET",
-            trigger_price=D(position.stop_loss),
-            label="sl",
-        )
-    if position.take_profit is not None and not any(
-        (o.client_order_id or "").startswith(f"aion-tp-{position.id.hex[:20]}")
-        and str(o.order_type).upper() in {"TAKE_PROFIT", "TAKE_PROFIT_MARKET"}
-        for o in open_orders
-    ):
-        tp_id = await _place_protective(
-            client,
-            db,
-            position,
-            order_type="TAKE_PROFIT_MARKET",
-            trigger_price=D(position.take_profit),
-            label="tp",
-        )
+        if configured is None:
+            continue
+        expected += 1
+        price = D(configured)
+        prefix = f"aion-{label}-{position.id.hex[:20]}"
+        candidates = [
+            order for order in open_orders
+            if stored_id is not None and stored_id in (order.order_id, order.client_order_id)
+            or order.client_order_id == prefix
+            or (order.client_order_id or "").startswith(f"{prefix}-")
+        ]
+        match = next((
+            order for order in candidates
+            if order.order_id and _matches_protection(
+                order, symbol=position.symbol, position_side=position.position_side,
+                quantity=D(position.quantity), order_types=order_types, trigger_price=price,
+            )
+        ), None)
+        if match is not None:
+            verified_id = match.order_id
+        elif candidates:
+            invalid.append(label)
+            continue
+        else:
+            verified_id = await _place_protective(
+                client, db, position, order_type=placement_type, trigger_price=price, label=label,
+            )
+        if label == "sl":
+            position.sl_order_id = verified_id
+        else:
+            position.tp_order_id = verified_id
+        if verified_id is not None:
+            confirmed += 1
 
-    position.sl_order_id = sl_id
-    position.tp_order_id = tp_id
-    expected = int(position.stop_loss is not None) + int(position.take_profit is not None)
-    present = int(sl_id is not None) + int(tp_id is not None)
-    if expected == 0:
-        position.protection_status = "NONE"
-    elif present >= expected:
+    if confirmed == expected:
         position.protection_status = "ACTIVE"
-    elif present:
+        position.last_error = None
+    elif confirmed:
         position.protection_status = "PARTIAL"
     else:
         position.protection_status = "MISSING"
+    if confirmed < expected:
+        position.last_error = (
+            f"保护单参数不匹配：{', '.join(invalid)}" if invalid else "保护单未能全部确认。"
+        )
 
 
 async def _recent_trades(
@@ -957,20 +999,22 @@ async def _sync_user_mode(
             positions_by_symbol = {
                 (p.symbol, str(p.position_side).upper()): p for p in open_positions
             }
+            orders_by_symbol: dict[str, list[OrderAck]] = {}
             for pos in open_positions:
-                protective = []
-                with contextlib.suppress(BinanceAPIError, ExchangeNetworkError, ExchangeTimeout):
-                    protective = [
-                        o
-                        for o in await client.open_orders(symbol=pos.symbol)
-                        if str(o.order_type).upper()
-                        in {"STOP", "STOP_MARKET", "TAKE_PROFIT", "TAKE_PROFIT_MARKET"}
-                    ]
-                has_sl = any(
-                    "STOP" in str(o.order_type).upper() and "TAKE" not in str(o.order_type).upper()
-                    for o in protective
+                if pos.symbol not in orders_by_symbol:
+                    orders_by_symbol[pos.symbol] = []
+                    with contextlib.suppress(BinanceAPIError, ExchangeNetworkError, ExchangeTimeout):
+                        orders_by_symbol[pos.symbol] = await client.open_orders(symbol=pos.symbol)
+                side = pos.position_side
+                if side == "BOTH":
+                    side = "LONG" if pos.quantity > 0 else "SHORT"
+                has_sl, has_tp = (
+                    any(_matches_protection(
+                        order, symbol=pos.symbol, position_side=side,
+                        quantity=pos.abs_quantity, order_types=types,
+                    ) for order in orders_by_symbol[pos.symbol])
+                    for types in (STOP_TYPES, TAKE_PROFIT_TYPES)
                 )
-                has_tp = any("TAKE_PROFIT" in str(o.order_type).upper() for o in protective)
                 db.add(
                     PositionSnapshot(
                         user_id=user_id,

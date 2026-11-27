@@ -550,6 +550,7 @@ async function loadHome() {
             <span class="status ${p.protection_status === "ACTIVE" ? "OK" : "VETO"}">保护单 ${esc(p.protection_status)}</span></div>
           <div class="li-sub">数量 ${n(p.quantity, 6)} · 开仓 ${n(p.entry_price, 4)} · ${esc(p.mode)} · ${ago(p.opened_at)}</div>
           <div class="li-sub">止损 ${p.stop_loss ? n(p.stop_loss, 4) : "—"} · 止盈 ${p.take_profit ? n(p.take_profit, 4) : "—"}</div>
+          ${p.last_error ? `<div class="li-sub warn">${esc(p.last_error)}</div>` : ""}
           <div class="inline" style="margin-top:8px"><button class="btn small danger" onclick="closeLive('${p.id}','${esc(p.symbol)}')">立即平仓</button></div>
         </div>`).join("")}
       </div>` : "";
@@ -1156,6 +1157,7 @@ async function loadAutopilot() {
           <div class="li-top"><b>${esc(p.symbol)} ${esc(p.position_side)} ${p.leverage}x</b>
             <span class="status ${p.protection_status === "ACTIVE" ? "OK" : "VETO"}">${esc(p.protection_status)}</span></div>
           <div class="li-sub">${n(p.quantity, 6)} · 开仓 ${n(p.entry_price, 4)} · 止损 ${p.stop_loss ? n(p.stop_loss, 4) : "—"} · 止盈 ${p.take_profit ? n(p.take_profit, 4) : "—"}</div>
+          ${p.last_error ? `<div class="li-sub warn">${esc(p.last_error)}</div>` : ""}
           <div class="inline" style="margin-top:8px"><button class="btn small danger" onclick="closeLive('${p.id}','${esc(p.symbol)}')">立即平仓</button></div>
         </div>`).join("")
       : '<div class="mutedbox">暂无真实持仓</div>';

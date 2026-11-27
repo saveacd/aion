@@ -358,6 +358,58 @@ def test_cancel_timeout_marks_unknown() -> None:
 
 
 @pytest.mark.asyncio(loop_scope="session")
+@pytest.mark.parametrize("case", ["wrong_position", "wrong_type", "wrong_trigger", "not_reducing", "missing"])
+async def test_live_protection_requires_match_and_can_replace_missing_order(
+    admin_user, db_session, monkeypatch, case,
+) -> None:
+    from aion.services.live_trading import ensure_protection
+
+    position = LivePosition(
+        id=uuid.uuid4(), user_id=admin_user.id, mode="TESTNET", symbol="BTCUSDT",
+        position_side="LONG", quantity=D("0.01"), entry_price=D("20000"), stop_loss=D("19000"),
+        sl_order_id="old-stop",
+    )
+    prefix = f"aion-sl-{position.id.hex[:20]}"
+    db_session.add(Order(
+        user_id=admin_user.id, client_order_id=prefix, exchange_order_id="old-stop", symbol="BTCUSDT",
+        side="SELL", order_type="STOP_MARKET", purpose="PROTECTIVE", quantity=D("0"),
+        status="CANCELED", mode="TESTNET",
+    ))
+    broker = FakeBroker()
+    if case != "missing":
+        broker.open_orders_result = [OrderAck(
+            symbol="BTCUSDT", side="SELL", status="NEW", order_id="old-stop", client_order_id=prefix,
+            order_type="TAKE_PROFIT_MARKET" if case == "wrong_type" else "STOP_MARKET",
+            position_side="SHORT" if case == "wrong_position" else "LONG",
+            stop_price=D("18000") if case == "wrong_trigger" else D("19000"),
+            close_position=case != "not_reducing",
+        )]
+
+    async def place(**kwargs):
+        assert case == "missing"
+        assert kwargs["close_position"] is True
+        assert kwargs["client_order_id"].startswith(prefix + "-") and len(kwargs["client_order_id"]) <= 36
+        broker.new_order_calls += 1
+        return OrderAck(
+            symbol="BTCUSDT", side="SELL", status="NEW", order_type="STOP_MARKET",
+            order_id="replacement", client_order_id=kwargs["client_order_id"],
+            position_side="LONG", stop_price=D("19000"), close_position=True,
+        )
+
+    monkeypatch.setattr(broker, "new_order", place)
+    await ensure_protection(broker, db_session, position)
+    await db_session.commit()
+    if case == "missing":
+        assert position.protection_status == "ACTIVE" and position.sl_order_id == "replacement"
+        assert broker.new_order_calls == 1
+        assert len(list(await db_session.scalars(select(Order)))) == 2
+    else:
+        assert position.protection_status == "MISSING" and position.sl_order_id == "old-stop"
+        assert "参数不匹配" in position.last_error
+        assert broker.new_order_calls == 0
+
+
+@pytest.mark.asyncio(loop_scope="session")
 @pytest.mark.parametrize("result", ["filled", "partial", "unconfirmed", "opposite_side", "no_fill_evidence"])
 async def test_close_api_keeps_protection_unless_exit_is_confirmed(
     client, auth_headers, admin_user, db_session, monkeypatch, result,
@@ -424,6 +476,7 @@ async def test_close_api_keeps_protection_unless_exit_is_confirmed(
         broker.open_orders_result = [OrderAck(
             symbol="BTCUSDT", side="SELL", order_type="STOP_MARKET", order_id="stop-1",
             client_order_id=f"aion-sl-{position.id.hex[:20]}", status="NEW",
+            position_side="LONG", stop_price=D("19000"), close_position=True,
         )]
     db_session.add(position)
     await db_session.commit()

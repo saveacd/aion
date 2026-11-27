@@ -776,6 +776,7 @@ data class LivePositionDto(
     val leverage: Int = 1,
     val status: String = "OPEN",
     @SerialName("protection_status") val protectionStatus: String = "PENDING",
+    @SerialName("last_error") val lastError: String? = null,
     @SerialName("opened_at") val openedAt: String? = null,
 )
 
