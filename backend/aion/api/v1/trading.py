@@ -20,7 +20,6 @@ from aion.api.deps import (
     CurrentUser,
     DbSession,
     SettingsDep,
-    assert_owner,
     record_audit,
     record_system_event,
     scope_to_user,
@@ -28,7 +27,7 @@ from aion.api.deps import (
 from aion.core.errors import AppError, ErrorCode
 from aion.execution.state import OrderState
 from aion.models.base import utcnow
-from aion.models.trading import Fill, Order, OrderEvent, RiskDecision, TradeIntent
+from aion.models.trading import Fill, Order, RiskDecision, TradeIntent
 from aion.schemas.common import AionModel
 from aion.schemas.trading import (
     CancelOrderRequest,
@@ -36,13 +35,13 @@ from aion.schemas.trading import (
     FillOut,
     IntentResult,
     OrderDetail,
-    OrderEventOut,
     OrderOut,
     RiskDecisionOut,
     TradeIntentIn,
     TradeIntentOut,
 )
 from aion.services.trading_tools import cancel_order as cancel_account_order
+from aion.services.trading_tools import get_order_status
 
 router = APIRouter(prefix="/trading", tags=["trading"])
 
@@ -281,28 +280,9 @@ async def get_order(
     db: DbSession,
     user: CurrentUser,
 ) -> OrderDetail:
-    order = await db.get(Order, order_id)
-    if order is None:
-        raise AppError(ErrorCode.NOT_FOUND, "Order not found.")
-    assert_owner(user, order.user_id, "Order not found.")
-
-    events = (
-        await db.execute(
-            select(OrderEvent)
-            .where(OrderEvent.order_id == order_id)
-            .order_by(OrderEvent.created_at.asc())
-        )
-    ).scalars().all()
-    fills = (
-        await db.execute(
-            select(Fill).where(Fill.order_id == order_id).order_by(Fill.traded_at.asc())
-        )
-    ).scalars().all()
-
-    detail = OrderDetail.model_validate(order)
-    detail.events = [OrderEventOut.model_validate(row) for row in events]
-    detail.fills = [FillOut.model_validate(row) for row in fills]
-    return detail
+    return await get_order_status(
+        db, user_id=user.id, order_id=order_id, administrative_read=user.is_admin,
+    )
 
 
 @router.get("/fills", response_model=FillList)

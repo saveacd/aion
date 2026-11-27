@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import uuid
 
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from aion.core.config import Settings
@@ -12,7 +13,8 @@ from aion.core.errors import AppError, ErrorCode
 from aion.execution.engine import ExecutionEngine, ExecutionError
 from aion.execution.state import TERMINAL_STATES
 from aion.models.base import utcnow
-from aion.models.trading import Order, RiskDecision, TradeIntent
+from aion.models.trading import Fill, Order, OrderEvent, RiskDecision, TradeIntent
+from aion.schemas.trading import FillOut, OrderDetail, OrderEventOut
 from aion.services.live_trading import LIVE_MODES, execute_live_entry, resolve_live_client
 
 
@@ -77,3 +79,26 @@ async def cancel_order(
     finally:
         await client.aclose()
     return order
+
+async def get_order_status(
+    db: AsyncSession,
+    *,
+    user_id: uuid.UUID,
+    order_id: uuid.UUID,
+    administrative_read: bool = False,
+) -> OrderDetail:
+    """Read the persisted status and its evidence without signing an exchange request."""
+    order = await db.get(Order, order_id)
+    if order is None or (not administrative_read and order.user_id != user_id):
+        raise AppError(ErrorCode.NOT_FOUND, "Order not found.")
+    events = await db.scalars(
+        select(OrderEvent).where(OrderEvent.order_id == order.id)
+        .order_by(OrderEvent.created_at, OrderEvent.id)
+    )
+    fills = await db.scalars(
+        select(Fill).where(Fill.order_id == order.id).order_by(Fill.traded_at, Fill.id)
+    )
+    detail = OrderDetail.model_validate(order)
+    detail.events = [OrderEventOut.model_validate(event) for event in events]
+    detail.fills = [FillOut.model_validate(fill) for fill in fills]
+    return detail

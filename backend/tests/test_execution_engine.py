@@ -25,7 +25,7 @@ from aion.execution.engine import (
     RiskNotApproved,
     build_client_order_id,
 )
-from aion.models.trading import Order, OrderEvent, RiskDecision, TradeIntent
+from aion.models.trading import Fill, Order, OrderEvent, RiskDecision, TradeIntent
 
 D = Decimal
 NOW = dt.datetime(2026, 1, 1, 12, 0, tzinfo=dt.UTC)
@@ -353,6 +353,44 @@ def test_cancel_timeout_marks_unknown() -> None:
 
     assert result.status == "UNKNOWN"
     assert len(engine.recovery_queue) == 1
+
+
+@pytest.mark.asyncio(loop_scope="session")
+async def test_order_status_tool_returns_only_owned_ledger_evidence(
+    client, auth_headers, db_session, trader_user, login
+) -> None:
+    from conftest import TRADER_PASSWORD, TRADER_USERNAME
+
+    from aion.core.errors import AppError, ErrorCode
+    from aion.services.trading_tools import get_order_status
+
+    order = Order(
+        user_id=trader_user.id, client_order_id="query-partial", symbol="BTCUSDT",
+        side="BUY", order_type="LIMIT", status="UNKNOWN", mode="TESTNET",
+        quantity=D("0.01"), filled_quantity=D("0.004"),
+    )
+    db_session.add(order)
+    await db_session.flush()
+    db_session.add(OrderEvent(order_id=order.id, event_type="UNKNOWN_OUTCOME", to_status="UNKNOWN"))
+    db_session.add(Fill(
+        order_id=order.id, exchange_trade_id="query-fill", symbol=order.symbol,
+        side=order.side, price=D("20000"), quantity=D("0.004"), quote_quantity=D("80"), traded_at=NOW,
+    ))
+    await db_session.commit()
+    with pytest.raises(AppError) as exc:
+        await get_order_status(db_session, user_id=uuid.uuid4(), order_id=order.id)
+    assert exc.value.code == ErrorCode.NOT_FOUND
+
+    path = f"/api/v1/trading/orders/{order.id}"
+    trader_headers = await login(TRADER_USERNAME, TRADER_PASSWORD)
+    for headers in (trader_headers, auth_headers):
+        response = await client.get(path, headers=headers)
+        assert response.status_code == 200
+        detail = response.json()
+        assert detail["status"] == "UNKNOWN"
+        assert D(detail["filled_quantity"]) == D("0.004")
+        assert [event["to_status"] for event in detail["events"]] == ["UNKNOWN"]
+        assert [fill["exchange_trade_id"] for fill in detail["fills"]] == ["query-fill"]
 
 
 @pytest.mark.asyncio(loop_scope="session")
