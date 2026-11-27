@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import datetime as dt
 import uuid
+from decimal import Decimal
 
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -13,9 +15,18 @@ from aion.core.errors import AppError, ErrorCode
 from aion.execution.engine import ExecutionEngine, ExecutionError
 from aion.execution.reconcile import LIVE_ORDER_STATUSES
 from aion.execution.state import TERMINAL_STATES
+from aion.models.account import AccountSnapshot, PositionSnapshot
 from aion.models.base import utcnow
 from aion.models.trading import Fill, Order, OrderEvent, RiskDecision, TradeIntent
-from aion.schemas.trading import FillOut, OrderDetail, OrderEventOut, OrderOut
+from aion.schemas.trading import (
+    AccountOut,
+    FillOut,
+    OrderDetail,
+    OrderEventOut,
+    OrderOut,
+    PortfolioOut,
+    PositionOut,
+)
 from aion.services.live_trading import LIVE_MODES, execute_live_entry, resolve_live_client
 
 
@@ -160,3 +171,81 @@ async def get_fills(
         .limit(limit).offset(offset)
     )
     return [FillOut.model_validate(row) for row in rows], int(total or 0)
+
+
+ACCOUNT_STALE_SECONDS = 300
+
+
+def _to_position(row: PositionSnapshot) -> PositionOut:
+    notional: Decimal | None = None
+    reference_price = row.mark_price or row.entry_price
+    if reference_price is not None and row.quantity:
+        notional = reference_price * row.quantity
+
+    pnl_pct: Decimal | None = None
+    if row.quantity and row.entry_price:
+        cost = row.entry_price * row.quantity
+        if cost:
+            pnl_pct = (row.unrealized_pnl / cost) * Decimal("100")
+
+    return PositionOut(
+        symbol=row.symbol,
+        position_side=row.position_side,
+        quantity=row.quantity,
+        entry_price=row.entry_price,
+        mark_price=row.mark_price,
+        unrealized_pnl=row.unrealized_pnl,
+        unrealized_pnl_pct=pnl_pct,
+        liquidation_price=row.liquidation_price,
+        leverage=row.leverage,
+        margin_mode=row.margin_mode,
+        notional_usd=notional,
+        has_stop_loss=row.has_stop_loss,
+        has_take_profit=row.has_take_profit,
+        stop_loss_price=row.stop_loss_price,
+        take_profit_price=row.take_profit_price,
+        protection_verified=row.protection_verified_at is not None,
+    )
+
+
+def _is_stale(captured_at: dt.datetime | None) -> bool:
+    if captured_at is None:
+        return True
+    return (utcnow() - captured_at).total_seconds() > ACCOUNT_STALE_SECONDS
+
+
+async def get_positions(
+    db: AsyncSession,
+    *,
+    user_id: uuid.UUID,
+    mode: str,
+    captured_at: dt.datetime,
+) -> list[PositionOut]:
+    """Read open positions for one completed snapshot batch."""
+    rows = await db.scalars(
+        select(PositionSnapshot).where(
+            PositionSnapshot.user_id == user_id,
+            PositionSnapshot.mode == mode,
+            PositionSnapshot.captured_at == captured_at,
+            PositionSnapshot.quantity != 0,
+        ).order_by(PositionSnapshot.symbol, PositionSnapshot.position_side, PositionSnapshot.id)
+    )
+    return [_to_position(row) for row in rows]
+
+
+async def get_account_state(
+    db: AsyncSession, *, user_id: uuid.UUID, mode: str
+) -> PortfolioOut | None:
+    """Read balances and positions from the latest completed batch for this account."""
+    snapshot = await db.scalar(
+        select(AccountSnapshot).where(
+            AccountSnapshot.user_id == user_id, AccountSnapshot.mode == mode,
+        ).order_by(AccountSnapshot.captured_at.desc(), AccountSnapshot.id).limit(1)
+    )
+    if snapshot is None:
+        return None
+    rows = await get_positions(db, user_id=user_id, mode=mode, captured_at=snapshot.captured_at)
+    account = AccountOut.model_validate(snapshot)
+    account.open_positions = len(rows)
+    account.stale = _is_stale(snapshot.captured_at)
+    return PortfolioOut(account=account, positions=rows)
