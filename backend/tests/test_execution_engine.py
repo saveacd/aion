@@ -356,11 +356,72 @@ def test_cancel_timeout_marks_unknown() -> None:
 
 
 @pytest.mark.asyncio(loop_scope="session")
+@pytest.mark.parametrize("issue", ["another_account", "another_mode", "wrong_symbol", "expired", "rejected"])
+async def test_place_tool_refuses_mismatched_authorization(
+    db_session, admin_user, settings, monkeypatch, issue
+) -> None:
+    from aion.core.db import get_sessionmaker
+    from aion.models.base import utcnow
+    from aion.services import trading_tools
+
+    intent = make_intent(
+        user_id=admin_user.id, status="APPROVED",
+        expires_at=utcnow() + dt.timedelta(minutes=-1 if issue == "expired" else 1),
+    )
+    db_session.add(intent)
+    await db_session.flush()
+    decision = RiskDecision(
+        intent_id=intent.id, user_id=admin_user.id,
+        symbol="ETHUSDT" if issue == "wrong_symbol" else intent.symbol,
+        mode="MAINNET" if issue == "another_mode" else intent.mode,
+        approved=issue != "rejected",
+    )
+    db_session.add(decision)
+    await db_session.commit()
+
+    async def execute(*args, **kwargs):
+        pytest.fail("An unauthorized intent reached the execution service")
+
+    monkeypatch.setattr(trading_tools, "execute_live_entry", execute)
+    with pytest.raises(PermissionError, match="matching approved"):
+        await trading_tools.place_order(
+            get_sessionmaker(), settings,
+            user_id=uuid.uuid4() if issue == "another_account" else admin_user.id,
+            mode=intent.mode, intent_id=intent.id, decision_id=decision.id,
+        )
+
+
+@pytest.mark.asyncio(loop_scope="session")
+async def test_cancel_tool_refuses_protection_and_another_account(
+    db_session, admin_user, settings, monkeypatch
+) -> None:
+    from aion.core.errors import AppError, ErrorCode
+    from aion.services import trading_tools
+
+    order = Order(
+        user_id=admin_user.id, client_order_id="protected-entry", symbol="BTCUSDT",
+        side="SELL", order_type="STOP_MARKET", purpose="PROTECTIVE",
+        status="ACKNOWLEDGED", quantity=D("0.01"), mode="TESTNET",
+    )
+    db_session.add(order)
+    await db_session.commit()
+
+    async def resolve_client(*args, **kwargs):
+        pytest.fail("An unauthorized cancel reached the Binance client")
+
+    monkeypatch.setattr(trading_tools, "resolve_live_client", resolve_client)
+    for user_id, code in [(uuid.uuid4(), ErrorCode.NOT_FOUND), (admin_user.id, ErrorCode.CONFLICT)]:
+        with pytest.raises(AppError) as exc:
+            await trading_tools.cancel_order(db_session, settings, user_id=user_id, order_id=order.id)
+        assert exc.value.code == code
+
+
+@pytest.mark.asyncio(loop_scope="session")
 @pytest.mark.parametrize("exchange_status", ["FILLED", "CANCELED", None])
 async def test_cancel_api_reports_and_persists_exchange_outcome(
     client, auth_headers, admin_user, db_session, monkeypatch, exchange_status
 ) -> None:
-    from aion.services import live_trading
+    from aion.services import trading_tools
 
     broker = FakeBroker()
     broker.cancel_error = ExchangeTimeout("cancel timeout")
@@ -382,7 +443,7 @@ async def test_cancel_api_reports_and_persists_exchange_outcome(
         pass
 
     monkeypatch.setattr(broker, "aclose", close_client, raising=False)
-    monkeypatch.setattr(live_trading, "resolve_live_client", resolve_client)
+    monkeypatch.setattr(trading_tools, "resolve_live_client", resolve_client)
     order = Order(
         user_id=admin_user.id,
         client_order_id="api-cancel-entry",

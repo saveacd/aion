@@ -471,7 +471,7 @@ async def test_live_cycle_routes_authorized_testnet_intent_without_daily_cap(set
     monkeypatch.setattr("aion.services.autopilot.read_research", research)
     monkeypatch.setattr("aion.services.autopilot.run_analysis", analyze)
     monkeypatch.setattr("aion.services.autopilot.evaluate_intent", risk)
-    monkeypatch.setattr("aion.services.autopilot.execute_live_entry", execute)
+    monkeypatch.setattr("aion.services.trading_tools.execute_live_entry", execute)
     await run_user_cycle(factory, settings, trader_user.id)
     async with factory() as db:
         cfg = await db.get(AutopilotConfig, trader_user.id)

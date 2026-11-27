@@ -25,10 +25,8 @@ from aion.api.deps import (
     record_system_event,
     scope_to_user,
 )
-from aion.core.db import get_sessionmaker
 from aion.core.errors import AppError, ErrorCode
-from aion.execution.engine import ExecutionEngine, ExecutionError
-from aion.execution.state import TERMINAL_STATES, OrderState
+from aion.execution.state import OrderState
 from aion.models.base import utcnow
 from aion.models.trading import Fill, Order, OrderEvent, RiskDecision, TradeIntent
 from aion.schemas.common import AionModel
@@ -44,6 +42,7 @@ from aion.schemas.trading import (
     TradeIntentIn,
     TradeIntentOut,
 )
+from aion.services.trading_tools import cancel_order as cancel_account_order
 
 router = APIRouter(prefix="/trading", tags=["trading"])
 
@@ -349,25 +348,9 @@ async def cancel_order(
     settings: SettingsDep,
     user: CurrentUser,
 ) -> CancelOrderResult:
-    order = await db.get(Order, order_id, with_for_update=True)
-    if order is None or order.user_id != user.id:
-        raise AppError(ErrorCode.NOT_FOUND, "Order not found.")
-
-    if order.mode == "PAPER":
-        raise AppError(ErrorCode.CONFLICT, "模拟盘订单会立即成交，没有可撤销的挂单。")
-
-    if order.status not in TERMINAL_STATES:
-        from aion.services.live_trading import resolve_live_client
-
-        client = await resolve_live_client(db, settings, user.id, order.mode)
-        if client is None:
-            raise _upstream_unavailable("未找到可用交易所 API Key，撤单未提交。")
-        try:
-            await ExecutionEngine(client, get_sessionmaker()).cancel_in_session(db, order)
-        except ExecutionError as exc:
-            raise AppError(ErrorCode.CONFLICT, str(exc)) from exc
-        finally:
-            await client.aclose()
+    order = await cancel_account_order(
+        db, settings, user_id=user.id, order_id=order_id, allow_operator_fallback=user.is_admin,
+    )
 
     canceled = order.status == OrderState.CANCELED
     await record_audit(

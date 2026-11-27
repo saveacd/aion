@@ -51,12 +51,10 @@ from aion.models.base import utcnow
 from aion.risk.service import evaluate_intent
 from aion.services.agent_service import resolve_provider_config, run_analysis
 from aion.services.learning import close_due_positions_and_record, maybe_distill_lessons
-from aion.services.live_trading import (
-    LIVE_MODES,
-    execute_live_entry,
-)
+from aion.services.live_trading import LIVE_MODES
 from aion.services.market_research import RESEARCH_MAX_AGE_SECONDS, read_research, recent
 from aion.services.market_stream import latest_price
+from aion.services.trading_tools import place_order
 
 logger = logging.getLogger(__name__)
 
@@ -685,34 +683,24 @@ async def _analyze_symbol(
                         await exec_db.commit()
                         filled = True
         elif mode in LIVE_MODES:
-            async with session_factory() as exec_db:
-                live_intent = await exec_db.get(TradeIntent, intent_id)
-                live_decision = await exec_db.get(RiskDecision, decision_id)
-            if live_intent is not None and live_decision is not None:
-                try:
-                    order = await execute_live_entry(
-                        session_factory,
-                        settings,
-                        user_id=user_id,
-                        intent=live_intent,
-                        decision=live_decision,
-                        mode=mode,
+            try:
+                order = await place_order(
+                    session_factory, settings, user_id=user_id, mode=mode,
+                    intent_id=intent_id, decision_id=decision_id,
+                )
+            except PermissionError as exc:
+                logger.warning("live execution refused: %s", exc)
+                return False
+            if order is not None and order.status == "FILLED":
+                async with session_factory() as exec_db:
+                    await exec_db.execute(
+                        update(TradeIntent).where(TradeIntent.id == intent_id).values(status="EXECUTED")
                     )
-                except PermissionError as exc:
-                    logger.warning("live execution refused: %s", exc)
-                    return False
-                if order is not None and order.status == "FILLED":
-                    async with session_factory() as exec_db:
-                        fresh = await exec_db.get(TradeIntent, intent_id)
-                        if fresh is not None:
-                            fresh.status = "EXECUTED"
-                        await exec_db.execute(
-                            update(AgentRun)
-                            .where(AgentRun.id == run_id)
-                            .values(intent_id=intent_id)
-                        )
-                        await exec_db.commit()
-                    filled = True
+                    await exec_db.execute(
+                        update(AgentRun).where(AgentRun.id == run_id).values(intent_id=intent_id)
+                    )
+                    await exec_db.commit()
+                filled = True
 
     if filled:
         async with session_factory() as db:
