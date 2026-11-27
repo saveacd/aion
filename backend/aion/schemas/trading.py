@@ -221,6 +221,17 @@ class AmendOrderRequest(AionModel):
     quantity: Qty = Field(gt=0)
 
 
+class ExecuteAmendOrderRequest(AmendOrderRequest):
+    request_id: uuid.UUID
+
+
+class AmendOrderResult(AionModel):
+    request_id: uuid.UUID
+    outcome: Literal["APPLIED", "PENDING", "REJECTED", "TERMINAL"]
+    order: OrderOut
+    reason_codes: list[str] = Field(default_factory=list)
+
+
 class AmendOrderPreview(AionModel):
     order_id: uuid.UUID
     status: str

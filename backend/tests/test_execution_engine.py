@@ -26,7 +26,7 @@ from aion.execution.engine import (
     RiskNotApproved,
     build_client_order_id,
 )
-from aion.models.autopilot import LivePosition, TradeOutcome
+from aion.models.autopilot import AutopilotConfig, LivePosition, TradeOutcome
 from aion.models.trading import Fill, Order, OrderEvent, RiskDecision, TradeIntent
 
 D = Decimal
@@ -355,6 +355,95 @@ def test_cancel_timeout_marks_unknown() -> None:
 
     assert result.status == "UNKNOWN"
     assert len(engine.recovery_queue) == 1
+
+
+@pytest.mark.asyncio(loop_scope="session")
+@pytest.mark.parametrize("scenario", ["applied", "timeout", "risk_refused", "filled_during_amend"])
+async def test_amend_execution_records_request_and_never_replays_ambiguous_write(
+    client, auth_headers, admin_user, db_session, monkeypatch, scenario,
+) -> None:
+    from aion.core.db import get_sessionmaker
+    from aion.models.base import utcnow
+    from aion.services import order_amendment
+
+    intent = make_intent(user_id=admin_user.id, order_type="LIMIT", stop_loss=D("17000"))
+    db_session.add(intent)
+    await db_session.flush()
+    order = Order(
+        user_id=admin_user.id, intent_id=intent.id, client_order_id="amend-execution",
+        exchange_order_id="42", symbol="BTCUSDT", side="BUY", order_type="LIMIT",
+        status="ACKNOWLEDGED", mode="TESTNET", quantity=D("0.010"), price=D("20000"),
+    )
+    db_session.add_all([order, AutopilotConfig(
+        user_id=admin_user.id, enabled=True, auto_execute=True, execution_mode="TESTNET",
+        live_authorized_at=utcnow(),
+    )])
+    await db_session.commit()
+    calls = []
+    confirmed_later = False
+
+    def ack(price, quantity, *, status="NEW", filled=D(0)):
+        return OrderAck(
+            symbol="BTCUSDT", status=status, side="BUY", order_type="LIMIT", order_id="42",
+            orig_qty=D(quantity), price=D(price), executed_qty=filled,
+        )
+
+    async def query_order(**kwargs):
+        calls.append("query")
+        if confirmed_later:
+            return ack("19500", "0.008")
+        return ack("20000", "0.010")
+
+    async def modify_order(**kwargs):
+        async with get_sessionmaker()() as other:
+            event = await other.scalar(select(OrderEvent).where(OrderEvent.event_type == "AMEND_REQUEST"))
+            assert event is not None
+        calls.append("modify")
+        if scenario == "timeout":
+            raise ExchangeTimeout("write timeout")
+        if scenario == "filled_during_amend":
+            return ack("20000", "0.010", status="FILLED", filled=D("0.010"))
+        return ack("19500", "0.008")
+
+    async def aclose():
+        pass
+
+    async def resolve(*args, **kwargs):
+        assert kwargs["allow_operator_fallback"] is False
+        return SimpleNamespace(query_order=query_order, modify_order=modify_order, aclose=aclose)
+
+    async def rules(*args):
+        return RULES
+
+    async def risk(*args, **kwargs):
+        assert kwargs["remaining"] == D("0.008")
+        return SimpleNamespace(approved=scenario != "risk_refused", reason_codes=["STOP_NEW_TRADES"])
+
+    monkeypatch.setattr(order_amendment, "resolve_live_client", resolve)
+    monkeypatch.setattr(order_amendment, "_rules", rules)
+    monkeypatch.setattr(order_amendment, "evaluate_amendment", risk)
+    path = f"/api/v1/trading/orders/{order.id}/amend"
+    payload = {"request_id": str(uuid.uuid4()), "price": "19500", "quantity": "0.008"}
+    first = await client.post(path, headers=auth_headers, json=payload)
+    assert first.status_code == 200
+    if scenario == "risk_refused":
+        assert first.json()["outcome"] == "REJECTED" and "modify" not in calls
+        assert first.json()["reason_codes"] == ["STOP_NEW_TRADES"]
+        return
+    if scenario == "timeout":
+        assert first.json()["outcome"] == "PENDING"
+        blocked = await client.post(path, headers=auth_headers, json=payload | {"request_id": str(uuid.uuid4())})
+        assert blocked.status_code == 409
+        confirmed_later = True
+    replay = await client.post(path, headers=auth_headers, json=payload)
+    assert replay.status_code == 200
+    assert calls.count("modify") == 1
+    if scenario == "filled_during_amend":
+        assert replay.json()["outcome"] == "TERMINAL"
+        assert replay.json()["order"]["status"] == "FILLED"
+    else:
+        assert replay.json()["outcome"] == "APPLIED"
+        assert D(replay.json()["order"]["price"]) == D("19500")
 
 
 @pytest.mark.asyncio(loop_scope="session")

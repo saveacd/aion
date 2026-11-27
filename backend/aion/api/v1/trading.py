@@ -33,8 +33,10 @@ from aion.schemas.common import AionModel
 from aion.schemas.trading import (
     AmendOrderPreview,
     AmendOrderRequest,
+    AmendOrderResult,
     CancelOrderRequest,
     CancelOrderResult,
+    ExecuteAmendOrderRequest,
     FillOut,
     IntentResult,
     OrderDetail,
@@ -43,6 +45,7 @@ from aion.schemas.trading import (
     TradeIntentIn,
     TradeIntentOut,
 )
+from aion.services.order_amendment import amend_order
 from aion.services.trading_tools import cancel_order as cancel_account_order
 from aion.services.trading_tools import get_fills, get_open_orders, get_order_status, preview_order_amendment
 
@@ -320,6 +323,14 @@ async def amend_preview(
     return await preview_order_amendment(
         db, user_id=user.id, order_id=order_id, price=payload.price, quantity=payload.quantity,
     )
+
+
+@router.post("/orders/{order_id}/amend", response_model=AmendOrderResult)
+async def execute_amendment(
+    order_id: uuid.UUID, payload: ExecuteAmendOrderRequest,
+    db: DbSession, settings: SettingsDep, user: CurrentUser,
+) -> AmendOrderResult:
+    return await amend_order(db, settings, user_id=user.id, order_id=order_id, payload=payload)
 
 
 @router.post("/orders/{order_id}/cancel", status_code=202, response_model=CancelOrderResult)

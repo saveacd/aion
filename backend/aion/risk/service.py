@@ -12,6 +12,7 @@ import contextlib
 import datetime as dt
 import time
 import uuid
+from dataclasses import replace
 from decimal import Decimal
 from typing import Any
 
@@ -425,6 +426,20 @@ async def evaluate_intent(db: AsyncSession, intent: TradeIntent) -> RiskDecision
 
     await db.flush()
     return decision
+
+
+async def evaluate_amendment(
+    db: AsyncSession, settings: Settings, original: TradeIntent, *, price: Decimal, remaining: Decimal,
+) -> RiskOutcome:
+    ctx, _ = await build_context(
+        db, settings=settings, symbol=original.symbol, mode=original.mode, user_id=original.user_id,
+    )
+    proposed = replace(
+        _intent_view(original, price),
+        quantity=remaining, reference_price=price, notional_usd=price * remaining,
+        expires_at=utcnow() + dt.timedelta(seconds=30),
+    )
+    return _ENGINE.evaluate(proposed, ctx)
 
 
 async def snapshot_status(

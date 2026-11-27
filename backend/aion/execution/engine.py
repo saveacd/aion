@@ -366,6 +366,16 @@ class ExecutionEngine:
         await self._transition(session, order, target, event_type)
         return target
 
+    async def apply_amendment_ack(self, session: AsyncSession, order: Order, ack: Any) -> None:
+        """Apply a verified amendment result, including a possible terminal race."""
+        if ack.price > D0 and ack.orig_qty >= max(order.filled_quantity, ack.executed_qty):
+            order.price = ack.price
+            order.quantity = ack.orig_qty
+        self._absorb_ack(order, ack)
+        target = from_exchange_status(ack.status)
+        if target is not OrderState.UNKNOWN and can_transition(_state_of(order), target):
+            await self._transition(session, order, target, "AMEND_EXCHANGE_ACK")
+
     async def recover_pending(self, *, user_id: uuid.UUID, mode: str) -> int:
         """Resolve persisted submissions through exchange queries only."""
         recoverable = {
