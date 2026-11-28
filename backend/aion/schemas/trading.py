@@ -278,7 +278,15 @@ class AmendOrderAction(AmendOrderRequest):
     order_id: uuid.UUID
 
 
-TradingOrderAction = Annotated[CancelOrderAction | AmendOrderAction, Field(discriminator="name")]
+class ClosePositionAction(AionModel):
+    name: Literal["close_position"]
+    position_id: uuid.UUID
+    percentage: int = Field(default=100, ge=1, le=100, strict=True)
+
+
+TradingOrderAction = Annotated[
+    CancelOrderAction | AmendOrderAction | ClosePositionAction, Field(discriminator="name")
+]
 
 
 class AgentCancelResult(AionModel):
@@ -302,6 +310,17 @@ class AgentAmendResult(AionModel):
     order_id: uuid.UUID
     request_id: uuid.UUID
     outcome: Literal["APPLIED", "PENDING", "REJECTED", "TERMINAL"]
+    order: AgentOrderOut | None = None
+    reason_codes: list[str] = Field(default_factory=list)
+
+
+class AgentCloseResult(AionModel):
+    name: Literal["close_position"] = "close_position"
+    position_id: uuid.UUID
+    request_id: uuid.UUID
+    outcome: Literal["CLOSED", "REDUCED", "PENDING", "REJECTED"]
+    position_status: str | None = None
+    remaining_position_quantity: Qty | None = None
     order: AgentOrderOut | None = None
     reason_codes: list[str] = Field(default_factory=list)
 

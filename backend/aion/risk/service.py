@@ -363,7 +363,24 @@ async def evaluate_intent(db: AsyncSession, intent: TradeIntent) -> RiskDecision
     )
     market = await _market_snapshot(db, intent.symbol)
     reference = D(market.last_price) if market is not None else None
+    return await _persist_intent_decision(db, intent, ctx, reference, started)
 
+
+async def evaluate_exit_intent(db: AsyncSession, settings: Settings, intent: TradeIntent) -> RiskDecision:
+    """Evaluate reduce-only exits without fetching entry-only market data."""
+    if intent.intent_type not in ("EXIT", "REDUCE"):
+        raise ValueError("A managed exit requires an exit or reduce intent")
+    started = time.perf_counter()
+    ctx = RiskContext(
+        mode=intent.mode, mainnet_enabled=settings.mainnet_enabled,
+        allowed_symbols=await _allowed_symbols(db, settings), now=utcnow(),
+    )
+    return await _persist_intent_decision(db, intent, ctx, None, started)
+
+
+async def _persist_intent_decision(
+    db: AsyncSession, intent: TradeIntent, ctx: RiskContext, reference: Decimal | None, started: float,
+) -> RiskDecision:
     try:
         view = _intent_view(intent, reference)
     except ValueError as exc:

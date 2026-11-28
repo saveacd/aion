@@ -48,16 +48,16 @@ from aion.models import (
 )
 from aion.models.base import utcnow
 from aion.risk.service import evaluate_intent
-from aion.schemas.trading import AmendOrderAction
+from aion.schemas.trading import AmendOrderAction, ClosePositionAction
 from aion.services.agent_service import resolve_provider_config, run_analysis
 from aion.services.learning import close_due_positions_and_record, maybe_distill_lessons
-from aion.services.live_trading import LIVE_MODES
+from aion.services.live_trading import LIVE_MODES, agent_controls_block
 from aion.services.market_research import RESEARCH_MAX_AGE_SECONDS, read_research, recent
 from aion.services.market_stream import latest_price
 from aion.services.order_amendment import amend_agent_order
 from aion.services.trading_tools import (
-    agent_controls_block,
     cancel_agent_order,
+    close_agent_position,
     has_working_agent_entry,
     place_order,
 )
@@ -604,6 +604,10 @@ async def _analyze_symbol(
         if allow_order_actions and float(result.confidence or 0) >= min_confidence:
             if isinstance(result.order_action, AmendOrderAction):
                 feedback = await amend_agent_order(
+                    session_factory, settings, user_id=user_id, run_id=run_id, action=result.order_action,
+                )
+            elif isinstance(result.order_action, ClosePositionAction):
+                feedback = await close_agent_position(
                     session_factory, settings, user_id=user_id, run_id=run_id, action=result.order_action,
                 )
             else:

@@ -602,7 +602,7 @@ async def build_inputs(
             else None
         ),
         "managed_positions": [
-            {"symbol": p.symbol, "side": p.position_side, "quantity": str(p.quantity),
+            {"position_id": str(p.id), "symbol": p.symbol, "side": p.position_side, "quantity": str(p.quantity),
              "entry": str(p.entry_price), "stop_loss": str(p.stop_loss) if p.stop_loss else None,
              "take_profit": str(p.take_profit) if p.take_profit else None}
             for p in managed_positions if p.symbol == symbol

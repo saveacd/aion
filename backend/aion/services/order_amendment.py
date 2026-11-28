@@ -28,10 +28,9 @@ from aion.schemas.trading import (
     ExecuteAmendOrderRequest,
     OrderOut,
 )
-from aion.services.live_trading import _rules, resolve_live_client
+from aion.services.live_trading import _rules, agent_mutation_block, resolve_live_client
 from aion.services.trading_tools import (
     agent_entry_orders,
-    agent_mutation_block,
     pending_agent_cancel,
     preview_order_amendment,
 )

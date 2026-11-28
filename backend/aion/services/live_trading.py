@@ -20,14 +20,16 @@ import contextlib
 import datetime as dt
 import logging
 import uuid
+from dataclasses import dataclass
 from decimal import Decimal
 from typing import Any
 
-from sqlalchemy import func, select
+from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from aion.core.config import Settings, TradingMode
 from aion.core.crypto import SecretBox
+from aion.core.errors import AppError, ErrorCode
 from aion.core.redis import distributed_lock
 from aion.exchange.client import MAINNET_BASE_URL, TESTNET_BASE_URL, BinanceFuturesClient
 from aion.exchange.errors import (
@@ -37,13 +39,14 @@ from aion.exchange.errors import (
     ExchangeTimeout,
 )
 from aion.exchange.orders import OrderAck
-from aion.exchange.symbols import SymbolRules
+from aion.exchange.symbols import SymbolRuleError, SymbolRules
 from aion.execution.engine import ExecutionEngine
 from aion.execution.reconcile import reconcile
 from aion.execution.state import TERMINAL_STATES, OrderState, can_transition, from_exchange_status
 from aion.models import (
     AccountSnapshot,
     AgentMessage,
+    AgentRun,
     AutopilotConfig,
     ExchangeAccount,
     Fill,
@@ -58,6 +61,7 @@ from aion.models import (
     TradingControlState,
 )
 from aion.models.base import utcnow
+from aion.risk.service import evaluate_exit_intent
 from aion.services.events import publish_event
 from aion.services.notifications import notify
 
@@ -73,6 +77,33 @@ _RULES_TTL_SECONDS = 3600.0
 
 def _now_ts() -> float:
     return dt.datetime.now(dt.UTC).timestamp()
+
+
+async def agent_controls_block(db: AsyncSession) -> str | None:
+    control = await db.get(TradingControlState, 1, populate_existing=True)
+    if control is None:
+        return None
+    if control.emergency_stop:
+        return "EMERGENCY_STOP"
+    if control.pause_ai:
+        return "AI_PAUSED"
+    if control.stop_new_trades:
+        return "STOP_NEW_TRADES"
+    return None
+
+
+async def agent_mutation_block(
+    db: AsyncSession, settings: Settings, *, user_id: uuid.UUID, mode: str, symbol: str,
+) -> str | None:
+    if mode not in LIVE_MODES or (mode == "MAINNET" and not settings.mainnet_enabled):
+        return "TRADING_MODE_UNAVAILABLE"
+    config = await db.get(AutopilotConfig, user_id, populate_existing=True)
+    if (
+        config is None or not config.enabled or not config.auto_execute or config.live_authorized_at is None
+        or config.execution_mode != mode or symbol not in {s.upper() for s in config.symbols or []}
+    ):
+        return "LIVE_AUTHORIZATION_REQUIRED"
+    return await agent_controls_block(db)
 
 
 async def resolve_live_client(
@@ -577,6 +608,16 @@ async def _resolve_exit_reason(
     return "SYNC", D(position.entry_price), None
 
 
+@dataclass(frozen=True, slots=True)
+class AgentExitRequest:
+    run_id: uuid.UUID
+    percentage: int
+
+    @property
+    def client_order_id(self) -> str:
+        return f"aex-{self.run_id.hex}"
+
+
 async def close_live_position(
     session_factory: async_sessionmaker[AsyncSession],
     settings: Settings,
@@ -585,6 +626,7 @@ async def close_live_position(
     reason: str = "MANUAL",
     allow_operator_fallback: bool = True,
     recover_only: bool = False,
+    agent_request: AgentExitRequest | None = None,
 ) -> bool:
     """Serialize manual and patrol exits for this managed position."""
     async with distributed_lock(f"live-exit:{position_id}", wait_seconds=0) as acquired:
@@ -592,7 +634,8 @@ async def close_live_position(
             return False
         return await _close_live_position(
             session_factory, settings, position_id, reason=reason,
-            allow_operator_fallback=allow_operator_fallback, recover_only=recover_only,
+            allow_operator_fallback=allow_operator_fallback and agent_request is None,
+            recover_only=recover_only, agent_request=agent_request,
         )
 
 
@@ -610,27 +653,82 @@ def _matching_live_position(
 
 
 async def _claim_live_exit(
-    session_factory: async_sessionmaker[AsyncSession], position_id: uuid.UUID,
-    live_quantity: Decimal, reason: str,
+    session_factory: async_sessionmaker[AsyncSession], settings: Settings, position_id: uuid.UUID,
+    live_quantity: Decimal, reason: str, *,
+    agent_request: AgentExitRequest | None = None,
+    rules: SymbolRules | None = None,
 ) -> Order | None:
     async with session_factory() as db:
         position = await db.get(LivePosition, position_id, with_for_update=True)
         if position is None or position.status != "OPEN" or position.exit_order_id is not None:
             return None
+        run = None
+        if agent_request is not None:
+            run = await db.get(AgentRun, agent_request.run_id, with_for_update=True)
+            if (
+                run is None or run.user_id != position.user_id or run.mode != position.mode
+                or run.symbol != position.symbol or run.trigger != "autopilot"
+            ):
+                raise AppError(ErrorCode.NOT_FOUND, "Position not found.")
+            if await db.scalar(select(Order.id).where(Order.client_order_id == agent_request.client_order_id)):
+                raise AppError(ErrorCode.CONFLICT, "Exit request already exists.",
+                               details={"reason_code": "EXIT_REQUEST_CONFLICT"})
+        percentage = agent_request.percentage if agent_request is not None else 100
+        quantity = min(live_quantity, D(position.quantity) * percentage / 100)
+        if rules is not None:
+            try:
+                quantity = rules.quantize_qty_for(quantity, "MARKET")
+                rules.check_qty_for(quantity, "MARKET")
+            except SymbolRuleError as exc:
+                raise AppError(ErrorCode.VALIDATION_ERROR, "Invalid exit quantity.",
+                               details={"reason_code": "EXIT_QUANTITY_BELOW_MINIMUM"}) from exc
+        intent_id = position.intent_id
+        risk_decision_id = None
+        if run is not None:
+            intent_key = f"agent-exit-{run.id}"
+            previous = await db.scalar(select(TradeIntent).where(TradeIntent.intent_key == intent_key))
+            if previous is not None:
+                raise AppError(
+                    ErrorCode.RISK_REJECTED, "Exit intent already evaluated.",
+                    details={"reason_codes": previous.rejection_detail.get("reason_codes", ["EXIT_REQUEST_CONFLICT"])},
+                )
+            intent = TradeIntent(
+                intent_key=intent_key, run_id=run.id, user_id=position.user_id, mode=position.mode,
+                symbol=position.symbol, side=_exit_side(position.position_side), position_side=position.position_side,
+                intent_type="EXIT" if percentage == 100 else "REDUCE", order_type="MARKET",
+                quantity=quantity, entry_price=position.entry_price, expires_at=utcnow() + dt.timedelta(minutes=5),
+            )
+            db.add(intent)
+            await db.flush()
+            decision = await evaluate_exit_intent(db, settings, intent)
+            run.intent_id = intent.id
+            intent.status = "APPROVED" if decision.approved else "REJECTED"
+            if not decision.approved:
+                intent.rejection_code = decision.reason_codes[0]
+                intent.rejection_detail = {"reason_codes": decision.reason_codes}
+                await db.commit()
+                raise AppError(
+                    ErrorCode.RISK_REJECTED, "Exit risk decision refused.",
+                    details={"reason_codes": decision.reason_codes},
+                )
+            intent_id, risk_decision_id = intent.id, decision.id
         order = Order(
-            client_order_id=f"aion-exit-{uuid.uuid4().hex[:25]}",
-            user_id=position.user_id, mode=position.mode, intent_id=position.intent_id,
+            client_order_id=agent_request.client_order_id if agent_request else f"aion-exit-{uuid.uuid4().hex[:25]}",
+            user_id=position.user_id, mode=position.mode, intent_id=intent_id, risk_decision_id=risk_decision_id,
             symbol=position.symbol, side=_exit_side(position.position_side),
             position_side=position.position_side, order_type="MARKET", purpose="EXIT", reduce_only=True,
-            quantity=min(live_quantity, D(position.quantity)), status=OrderState.SUBMITTED.value,
+            quantity=quantity, status=OrderState.SUBMITTED.value,
             time_in_force="GTC", submit_attempts=1, submitted_at=utcnow(),
         )
         db.add(order)
         await db.flush()
         position.exit_order_id = order.id
+        evidence = {"position_id": str(position.id), "reason": reason, "percentage": percentage}
+        if agent_request:
+            evidence["run_id"] = str(agent_request.run_id)
         db.add(OrderEvent(
             order_id=order.id, event_type="EXIT_REQUEST", to_status=order.status,
-            payload={"position_id": str(position.id), "reason": reason},
+            payload=evidence,
         ))
         await db.commit()
         return order
@@ -710,7 +808,7 @@ async def _record_live_close(
 async def _apply_live_exit(
     session_factory: async_sessionmaker[AsyncSession], client: BinanceFuturesClient,
     position_id: uuid.UUID, order_id: uuid.UUID, ack: OrderAck | None, reason: str,
-    *, rejected_code: int | None = None,
+    *, rejected_code: str | int | None = None,
 ) -> Decimal | None:
     async with session_factory() as db:
         position = await db.get(LivePosition, position_id, with_for_update=True)
@@ -761,6 +859,11 @@ async def _apply_live_exit(
         if delta == D0:
             if target in TERMINAL_STATES:
                 position.exit_order_id = None
+                if executed == D0 and order.risk_decision_id is not None:
+                    code = order.error_code or f"EXIT_{order.status}"
+                    await db.execute(update(TradeIntent).where(TradeIntent.id == order.intent_id).values(
+                        status="REJECTED", rejection_code=code, rejection_detail={"reason_codes": [code]},
+                    ))
             await db.commit()
             return None
 
@@ -803,6 +906,10 @@ async def _apply_live_exit(
             order_id=order.id, event_type="EXIT_FILL_ACCOUNTED", to_status=order.status,
             payload={"position_id": str(position.id), "quantity": str(delta)},
         ))
+        if order.risk_decision_id is not None:
+            await db.execute(
+                update(TradeIntent).where(TradeIntent.id == order.intent_id).values(status="EXECUTED")
+            )
         await db.commit()
         if not closes:
             with contextlib.suppress(ExchangeError):
@@ -821,12 +928,35 @@ async def _close_live_position(
     reason: str,
     allow_operator_fallback: bool,
     recover_only: bool = False,
+    agent_request: AgentExitRequest | None = None,
 ) -> bool:
     async with session_factory() as db:
         position = await db.get(LivePosition, position_id)
         if position is None or position.status != "OPEN":
             return False
         pending = await db.get(Order, position.exit_order_id) if position.exit_order_id else None
+        if agent_request is not None:
+            order = await db.scalar(select(Order).where(Order.client_order_id == agent_request.client_order_id))
+            if order is not None:
+                request = await db.scalar(select(OrderEvent).where(
+                    OrderEvent.order_id == order.id, OrderEvent.event_type == "EXIT_REQUEST",
+                ))
+                if (
+                    request is None or request.payload.get("position_id") != str(position.id)
+                    or request.payload.get("percentage") != agent_request.percentage
+                ):
+                    raise AppError(ErrorCode.CONFLICT, "Exit request does not match.",
+                                   details={"reason_code": "EXIT_REQUEST_CONFLICT"})
+                if pending is None or pending.id != order.id:
+                    return False
+            elif position.exit_order_id is not None:
+                raise AppError(ErrorCode.CONFLICT, "Another exit is pending.",
+                               details={"reason_code": "EXIT_IN_PROGRESS"})
+            blocked = await agent_mutation_block(
+                db, settings, user_id=position.user_id, mode=position.mode, symbol=position.symbol,
+            )
+            if blocked:
+                raise AppError(ErrorCode.SAFETY_LOCK, "Agent exit blocked.", details={"reason_code": blocked})
         if pending is None and (recover_only or position.exit_order_id is not None):
             return False
         if pending is not None:
@@ -842,6 +972,8 @@ async def _close_live_position(
             ):
                 return False
             reason = claim.payload["reason"]
+            if claim.payload.get("run_id") is not None:
+                allow_operator_fallback = False
         client = await resolve_live_client(
             db, settings, position.user_id, position.mode, allow_operator_fallback=allow_operator_fallback,
         )
@@ -871,16 +1003,32 @@ async def _close_live_position(
                     )
                     await db.commit()
             else:
-                order = await _claim_live_exit(session_factory, position.id, live.abs_quantity, reason)
+                rules = await _rules(client, position.symbol) if agent_request and agent_request.percentage < 100 else None
+                order = await _claim_live_exit(
+                    session_factory, settings, position.id, live.abs_quantity, reason,
+                    agent_request=agent_request, rules=rules,
+                )
                 if order is None:
                     return False
+                if agent_request is not None:
+                    async with session_factory() as db:
+                        blocked = await agent_mutation_block(
+                            db, settings, user_id=position.user_id, mode=position.mode, symbol=position.symbol,
+                        )
+                    if blocked:
+                        await _apply_live_exit(
+                            session_factory, client, position.id, order.id, None, reason, rejected_code=blocked,
+                        )
+                        return False
                 ack = None
                 rejected_code = None
                 try:
-                    ack = await _with_position_side_fallback(
-                        client.new_order, order.position_side, symbol=order.symbol, side=order.side,
+                    # Hedge accounts close the named leg with the opposite side.
+                    # Binance accepts reduceOnly only for one-way orders.
+                    ack = await client.new_order(
+                        symbol=order.symbol, side=order.side, position_side=live.position_side,
                         order_type=order.order_type, quantity=order.quantity,
-                        client_order_id=order.client_order_id, reduce_only=True,
+                        client_order_id=order.client_order_id, reduce_only=live.position_side == "BOTH",
                     )
                 except BinanceAPIError as exc:
                     if not exc.retryable:

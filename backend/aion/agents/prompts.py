@@ -73,6 +73,9 @@ CHIEF_DECISION_PROMPT = f"""
   order_action（name=amend_order、order_id、price、quantity），仅限本账户未终结的托管 GTC 入场限价单。
   quantity 是含已成交量的总委托量。提案须保持报价与风险约束，执行前重新风控。
   get_risk_state 的 last_amend_order 是上次回报。PENDING 时通过 get_order_status.last_amendment 核对后续结果。
+- trading_tools.actions 包含 close_position 时，可提交 NO_TRADE 与独立的 order_action，
+  给出 name=close_position、managed_positions 中的本地 position_id 和拟平仓的 percentage（1–100）。
+  100 表示平掉剩余托管仓位，较小比例表示减仓。get_risk_state 的 last_close_position 会记录上次执行回报。
 - 数据不足、信号冲突或置信度不足时应倾向 NO_TRADE。
 - 你无权绕过风控，也不得声称已执行任何订单。
 - 输入中的 learning 字段是本账户过去模拟交易的真实结果统计与服务器提炼的经验教训：

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import datetime as dt
+import logging
 import uuid
 from collections.abc import Sequence
 from decimal import Decimal
@@ -22,7 +23,7 @@ from aion.execution.reconcile import LIVE_ORDER_STATUSES
 from aion.execution.state import TERMINAL_STATES, OrderState
 from aion.models.account import AccountSnapshot, PositionSnapshot, TradingControlState
 from aion.models.agent import AgentMessage, AgentRun
-from aion.models.autopilot import AutopilotConfig, LivePosition
+from aion.models.autopilot import LivePosition
 from aion.models.base import utcnow
 from aion.models.market import MarketSnapshot
 from aion.models.trading import Fill, Order, OrderEvent, RiskDecision, TradeIntent
@@ -31,9 +32,11 @@ from aion.schemas.market import TickerOut
 from aion.schemas.trading import (
     AccountOut,
     AgentCancelResult,
+    AgentCloseResult,
     AgentOrderOut,
     AmendOrderPreview,
     CancelOrderResult,
+    ClosePositionAction,
     FillOut,
     OrderDetail,
     OrderEventOut,
@@ -45,11 +48,15 @@ from aion.schemas.trading import (
 )
 from aion.services.live_trading import (
     LIVE_MODES,
+    AgentExitRequest,
+    agent_mutation_block,
     close_live_position,
     execute_live_entry,
     resolve_live_client,
 )
 from aion.services.market_stream import latest_price, recent_market_events
+
+logger = logging.getLogger(__name__)
 
 
 async def preview_order_amendment(
@@ -147,33 +154,6 @@ async def cancel_order(
     finally:
         await client.aclose()
     return order
-
-
-async def agent_controls_block(db: AsyncSession) -> str | None:
-    control = await db.get(TradingControlState, 1, populate_existing=True)
-    if control is None:
-        return None
-    if control.emergency_stop:
-        return "EMERGENCY_STOP"
-    if control.pause_ai:
-        return "AI_PAUSED"
-    if control.stop_new_trades:
-        return "STOP_NEW_TRADES"
-    return None
-
-
-async def agent_mutation_block(
-    db: AsyncSession, settings: Settings, *, user_id: uuid.UUID, mode: str, symbol: str,
-) -> str | None:
-    if mode not in LIVE_MODES or (mode == "MAINNET" and not settings.mainnet_enabled):
-        return "TRADING_MODE_UNAVAILABLE"
-    config = await db.get(AutopilotConfig, user_id, populate_existing=True)
-    if (
-        config is None or not config.enabled or not config.auto_execute or config.live_authorized_at is None
-        or config.execution_mode != mode or symbol not in {s.upper() for s in config.symbols or []}
-    ):
-        return "LIVE_AUTHORIZATION_REQUIRED"
-    return await agent_controls_block(db)
 
 
 def _agent_cancel_result(order: Order) -> AgentCancelResult:
@@ -640,12 +620,13 @@ async def read_agent_trading_tools(
                 select(AgentMessage.structured).join(AgentRun).where(
                     AgentRun.user_id == user_id, AgentRun.mode == mode.value, AgentRun.symbol == symbol,
                     AgentRun.trigger == "autopilot", AgentMessage.agent_name == "trading_tools",
-                    tool.in_(("cancel_order", "amend_order")),
+                    tool.in_(("cancel_order", "amend_order", "close_position")),
                 ).ext(distinct_on(tool)).order_by(tool, AgentMessage.created_at.desc(), AgentMessage.id.desc())
             )
             latest = {report["name"]: report for report in reports}
             data["last_cancel_order"] = latest.get("cancel_order")
             data["last_amend_order"] = latest.get("amend_order")
+            data["last_close_position"] = latest.get("close_position")
         results.append({"name": query.name, "data": data, "reason_code": reason_code})
     return results
 
@@ -669,3 +650,61 @@ async def close_position(
     except (ExchangeError, RedisError):
         closed = False
     return position, closed
+
+
+async def close_agent_position(
+    session_factory: async_sessionmaker[AsyncSession], settings: Settings, *,
+    user_id: uuid.UUID, run_id: uuid.UUID, action: ClosePositionAction,
+) -> AgentCloseResult:
+    request = AgentExitRequest(run_id=run_id, percentage=action.percentage)
+    ids = {"position_id": action.position_id, "request_id": run_id}
+    async with session_factory() as db:
+        run = await db.get(AgentRun, run_id)
+        position = await db.get(LivePosition, action.position_id)
+        if (
+            run is None or position is None or run.user_id != user_id or position.user_id != user_id
+            or run.trigger != "autopilot" or position.mode not in LIVE_MODES
+            or position.mode != run.mode or position.symbol != run.symbol
+        ):
+            return AgentCloseResult(**ids, outcome="REJECTED", reason_codes=["POSITION_NOT_FOUND"])
+
+    try:
+        await close_live_position(session_factory, settings, action.position_id, reason="AGENT", agent_request=request)
+    except AppError as exc:
+        code = exc.details.get("reason_code", exc.code.value)
+        return AgentCloseResult(
+            **ids, outcome="PENDING" if code == "EXIT_IN_PROGRESS" else "REJECTED",
+            position_status=position.status, remaining_position_quantity=position.quantity,
+            reason_codes=exc.details.get("reason_codes", [code]),
+        )
+    except (ExchangeError, RedisError) as exc:
+        # An operation can fail after its request was committed. Read the durable state.
+        logger.warning("agent exit interrupted for position=%s: %s", action.position_id, type(exc).__name__)
+
+    async with session_factory() as db:
+        position = await db.get(LivePosition, action.position_id)
+        order = await db.scalar(select(Order).join(OrderEvent).where(
+            Order.client_order_id == request.client_order_id, Order.user_id == user_id,
+            Order.mode == run.mode, Order.symbol == run.symbol,
+            OrderEvent.event_type == "EXIT_REQUEST",
+            OrderEvent.payload["position_id"].as_string() == str(action.position_id),
+            OrderEvent.payload["percentage"].as_integer() == request.percentage,
+        ))
+    if position is None:
+        return AgentCloseResult(**ids, outcome="REJECTED", reason_codes=["POSITION_NOT_FOUND"])
+    reasons = []
+    if position.status == "CLOSED":
+        outcome = "CLOSED"
+    elif position.exit_order_id is not None and (order is None or position.exit_order_id == order.id):
+        outcome = "PENDING"
+        reasons = ["EXCHANGE_OUTCOME_UNCONFIRMED"]
+    elif order is not None and order.filled_quantity > 0:
+        outcome = "REDUCED"
+    else:
+        outcome = "REJECTED"
+        reasons = [(order.error_code or f"EXIT_{order.status}") if order is not None else "EXIT_NOT_SUBMITTED"]
+    return AgentCloseResult(
+        **ids, outcome=outcome, position_status=position.status,
+        remaining_position_quantity=0 if position.status == "CLOSED" else position.quantity,
+        order=AgentOrderOut.model_validate(order) if order is not None else None, reason_codes=reasons,
+    )

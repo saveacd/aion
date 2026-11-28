@@ -722,3 +722,158 @@ async def test_reviewed_order_actions_run_under_the_entry_cap(settings, trader_u
         assert result["order"]["status"] == "CANCELED"
         assert D(result["order"]["filled_quantity"]) == D("0.004")
         assert D(result["order"]["remaining_quantity"]) == D("0.006")
+
+
+@pytest.mark.parametrize("scenario", [
+    "close", "hedge_close", "reduce", "pending", "revoked", "below_minimum", "risk_refused",
+])
+async def test_reviewed_agent_exit_uses_durable_reduce_order(settings, trader_user, monkeypatch, scenario):
+    from types import SimpleNamespace
+
+    from test_execution_engine import RULES
+    from test_orchestrator import CHIEF_NO_TRADE, all_payloads, build
+
+    from aion.core.config import TradingMode
+    from aion.exchange.orders import OrderAck
+    from aion.models.autopilot import LivePosition
+    from aion.models.market import MarketSymbol
+    from aion.schemas.trading import ClosePositionAction, TradingSnapshotQuery
+    from aion.services import agent_service, live_trading, trading_tools
+
+    factory = get_sessionmaker()
+    position = LivePosition(
+        user_id=trader_user.id, mode="TESTNET", symbol="BTCUSDT", position_side="LONG",
+        quantity=D("0.010"), entry_price=D("20000"), stop_loss=D("19800"), sl_order_id="old-stop",
+    )
+    async with factory() as db:
+        db.add_all([position, AutopilotConfig(
+            user_id=trader_user.id, enabled=True, auto_execute=True, execution_mode="TESTNET",
+            symbols=["BTCUSDT"], live_authorized_at=utcnow(),
+        )])
+        if scenario == "risk_refused":
+            db.add(MarketSymbol(
+                symbol="ETHUSDT", base_asset="ETH", quote_asset="USDT", tick_size=D(".01"), step_size=D(".001"),
+                min_qty=D(".001"), max_qty=D("1000"), min_notional=D(5), is_allowed=True,
+            ))
+        await db.commit()
+
+    percentage = {"reduce": 55, "revoked": 55, "below_minimum": 1}.get(scenario, 100)
+    action = ClosePositionAction(
+        name="close_position", position_id=position.id, percentage=percentage,
+    )
+    payloads = all_payloads()
+    payloads["chief_decision"] = {
+        **CHIEF_NO_TRADE, "reason": "reduce exposure", "order_action": action.model_dump(mode="json"),
+    }
+    orchestrator, gateway = build(payloads)
+    orders = []
+    canceled = []
+    hedge = scenario == "hedge_close"
+
+    async def provider(*_):
+        return object()
+
+    async def research(_):
+        return {
+            "version": str(trader_user.id), "as_of": utcnow().isoformat(),
+            "inputs": {"interval": "15m"}, "conclusions": {},
+        }
+
+    async def inputs(*_, **__):
+        return {"managed_positions": [{"position_id": str(position.id), "side": "LONG"}]}
+
+    async def positions(**_):
+        return [SimpleNamespace(
+            symbol="BTCUSDT", position_side="LONG" if hedge else "BOTH", quantity=D("0.010"), abs_quantity=D("0.010"),
+        )]
+
+    async def rules(*_):
+        if scenario == "revoked":
+            async with factory() as db:
+                cfg = await db.get(AutopilotConfig, trader_user.id)
+                cfg.live_authorized_at = None
+                await db.commit()
+        return RULES
+
+    async def query(**_):
+        latest = orders[-1]
+        return OrderAck(
+            symbol="BTCUSDT", side="SELL", order_type="MARKET", order_id="exit-ack",
+            client_order_id=latest["client_order_id"], orig_qty=latest["quantity"],
+            status="NEW" if scenario == "pending" else "FILLED",
+            executed_qty=D(0) if scenario == "pending" else latest["quantity"],
+            avg_price=D(0) if scenario == "pending" else D("19950"),
+        )
+
+    async def submit(**kwargs):
+        assert kwargs["reduce_only"] is (not hedge) and kwargs["side"] == "SELL"
+        assert kwargs["position_side"] == ("LONG" if hedge else "BOTH")
+        assert kwargs["quantity"] == (D("0.005") if scenario == "reduce" else D("0.010"))
+        orders.append(kwargs)
+        return await query()
+
+    async def cancel(**kwargs):
+        canceled.append(kwargs["order_id"])
+
+    async def open_orders(**_):
+        return [OrderAck(
+            symbol="BTCUSDT", side="SELL", order_type="STOP_MARKET", status="NEW", order_id="old-stop",
+            position_side="LONG", stop_price=D("19800"), close_position=True,
+        )]
+
+    async def trades(**_):
+        return []
+
+    async def aclose():
+        pass
+
+    async def resolve(*_, **kwargs):
+        assert kwargs["allow_operator_fallback"] is False
+        return SimpleNamespace(
+            positions=positions, new_order=submit, query_order=query, cancel_order=cancel,
+            user_trades=trades, open_orders=open_orders, aclose=aclose,
+        )
+
+    monkeypatch.setattr("aion.services.autopilot.resolve_provider_config", provider)
+    monkeypatch.setattr("aion.services.autopilot.read_research", research)
+    monkeypatch.setattr(agent_service, "build_inputs", inputs)
+    monkeypatch.setattr(agent_service, "build_orchestrator", lambda *_: orchestrator)
+    monkeypatch.setattr(live_trading, "resolve_live_client", resolve)
+    monkeypatch.setattr(live_trading, "_rules", rules)
+    await run_user_cycle(factory, settings, trader_user.id)
+
+    async with factory() as db:
+        risks = await trading_tools.read_agent_trading_tools(
+            db, settings, user_id=trader_user.id, mode=TradingMode.TESTNET, symbol="BTCUSDT",
+            queries=[TradingSnapshotQuery(name="get_risk_state")],
+        )
+        decision = await db.scalar(select(RiskDecision).where(RiskDecision.user_id == trader_user.id))
+    report = risks[0]["data"]["last_close_position"]
+    assert gateway.calls == ["chief_decision", "adversarial_review"]
+    closed = scenario in {"close", "hedge_close"}
+    assert report["outcome"] == (
+        "CLOSED" if closed else {"reduce": "REDUCED", "pending": "PENDING"}.get(scenario, "REJECTED")
+    )
+    assert D(report["remaining_position_quantity"]) == (
+        D(0) if closed else D(".005") if scenario == "reduce" else D(".010")
+    )
+    assert canceled == (["old-stop"] if closed else [])
+    if rejection := {
+        "revoked": "LIVE_AUTHORIZATION_REQUIRED", "below_minimum": "EXIT_QUANTITY_BELOW_MINIMUM",
+        "risk_refused": "SYMBOL_NOT_ALLOWED",
+    }.get(scenario):
+        assert orders == [] and report["reason_codes"] == [rejection]
+        if scenario == "risk_refused":
+            assert decision is not None and not decision.approved
+        return
+    assert decision is not None and decision.approved
+    run_id = uuid.UUID(report["request_id"])
+    replay = await trading_tools.close_agent_position(factory, settings, user_id=trader_user.id, run_id=run_id, action=action)
+    assert replay.outcome == report["outcome"] and len(orders) == 1
+    blocked = await trading_tools.close_agent_position(factory, settings, user_id=uuid.uuid4(), run_id=run_id, action=action)
+    assert blocked.reason_codes == ["POSITION_NOT_FOUND"]
+    if scenario == "reduce":
+        changed = await trading_tools.close_agent_position(
+            factory, settings, user_id=trader_user.id, run_id=run_id, action=action.model_copy(update={"percentage": 60}),
+        )
+        assert changed.reason_codes == ["EXIT_REQUEST_CONFLICT"] and len(orders) == 1
