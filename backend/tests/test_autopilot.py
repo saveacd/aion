@@ -23,7 +23,7 @@ from aion.models import (
 )
 from aion.models.account import AccountSnapshot
 from aion.models.base import utcnow
-from aion.models.trading import Fill, Order, RiskDecision
+from aion.models.trading import Fill, Order, OrderEvent, RiskDecision
 from aion.services.autopilot import _consume_watch_triggers, run_user_cycle
 from aion.services.learning import close_due_positions_and_record, performance_report
 
@@ -523,20 +523,25 @@ async def test_live_cycle_persists_entry_evidence_for_agent(settings, trader_use
     assert await get_redis().get(f"aion:mainnet:armed:{trader_user.id}") is None
 
 
-@pytest.mark.parametrize("scenario", ["confirmed", "veto", "revoked", "restart"])
-async def test_reviewed_cancel_runs_under_the_entry_cap(settings, trader_user, monkeypatch, scenario):
+@pytest.mark.parametrize("scenario", [
+    "confirmed", "veto", "revoked", "restart", "amend", "amend_revoked", "amend_recovers", "amend_cancel_pending",
+])
+async def test_reviewed_order_actions_run_under_the_entry_cap(settings, trader_user, monkeypatch, scenario):
     from types import SimpleNamespace
 
+    from test_execution_engine import RULES
     from test_orchestrator import ADVERSARIAL_VETO, CHIEF_NO_TRADE, all_payloads, build
 
     from aion.core.config import TradingMode
     from aion.exchange.errors import ExchangeTimeout
     from aion.exchange.orders import OrderAck
+    from aion.execution.engine import ExecutionEngine
     from aion.models.agent import AgentRun
-    from aion.schemas.trading import TradingSnapshotQuery
-    from aion.services import agent_service, trading_tools
+    from aion.schemas.trading import AmendOrderAction, OrderStatusQuery, TradingSnapshotQuery
+    from aion.services import agent_service, order_amendment, trading_tools
 
     factory = get_sessionmaker()
+    is_amend = scenario.startswith("amend")
     async with factory() as db:
         old_run = AgentRun(
             user_id=trader_user.id, symbol="BTCUSDT", interval="15m", trigger="autopilot", mode="TESTNET",
@@ -545,7 +550,7 @@ async def test_reviewed_cancel_runs_under_the_entry_cap(settings, trader_user, m
         await db.flush()
         intent = TradeIntent(
             user_id=trader_user.id, run_id=old_run.id, intent_key="pending-entry",
-            symbol="BTCUSDT", side="BUY", position_side="LONG",
+            symbol="BTCUSDT", side="BUY", position_side="LONG", order_type="LIMIT", stop_loss=D("17000"),
             expires_at=utcnow() + dt.timedelta(minutes=5), mode="TESTNET",
         )
         db.add(intent)
@@ -553,24 +558,33 @@ async def test_reviewed_cancel_runs_under_the_entry_cap(settings, trader_user, m
         order = Order(
             user_id=trader_user.id, intent_id=intent.id, client_order_id="working-entry", symbol="BTCUSDT",
             side="BUY", order_type="LIMIT", status="PARTIALLY_FILLED", quantity=D("0.010"),
-            filled_quantity=D("0.004"), mode="TESTNET",
+            filled_quantity=D("0.004"), mode="TESTNET", price=D("20000"),
         )
         db.add_all([order, AutopilotConfig(
             user_id=trader_user.id, enabled=True, auto_execute=True, execution_mode="TESTNET",
             symbols=["BTCUSDT"], live_authorized_at=utcnow(), max_trades_per_day=1,
             trades_today=1, trades_today_date=utcnow().date(),
         )])
+        if scenario == "amend_cancel_pending":
+            await db.flush()
+            db.add(OrderEvent(
+                order_id=order.id, event_type="AGENT_CANCEL_REQUEST",
+                payload={"run_id": str(old_run.id), "aborted": False},
+            ))
         await db.commit()
     payloads = all_payloads()
+    action = {"name": "cancel_order", "order_id": str(order.id)}
+    if is_amend:
+        action = {**action, "name": "amend_order", "price": "19500", "quantity": "0.008"}
     payloads["chief_decision"] = {
-        **CHIEF_NO_TRADE, "reason": "entry setup expired",
-        "order_action": {"name": "cancel_order", "order_id": str(order.id)},
+        **CHIEF_NO_TRADE, "reason": "entry setup changed", "order_action": action,
     }
     if scenario == "veto":
         payloads["adversarial_review"] = ADVERSARIAL_VETO
     orchestrator, gateway = build(payloads)
     original_call = gateway.call
     calls = []
+    amended = False
 
     async def call(role, *args, **kwargs):
         if role == "adversarial_review" and scenario == "revoked":
@@ -601,22 +615,52 @@ async def test_reviewed_cancel_runs_under_the_entry_cap(settings, trader_user, m
 
     async def query(**kwargs):
         calls.append("query")
+        if is_amend:
+            return OrderAck(
+                symbol="BTCUSDT", status="PARTIALLY_FILLED", side="BUY", order_type="LIMIT",
+                client_order_id="working-entry", executed_qty=D("0.004"),
+                price=D("19500") if amended else D("20000"), orig_qty=D("0.008") if amended else D("0.010"),
+            )
         return OrderAck(
             symbol="BTCUSDT", status="CANCELED", side="BUY", order_type="LIMIT", executed_qty=D("0.004"),
         )
+
+    async def modify(**kwargs):
+        nonlocal amended
+        assert kwargs["client_order_id"] == "working-entry"
+        calls.append("modify")
+        if scenario == "amend_recovers":
+            raise ExchangeTimeout("amend response lost")
+        amended = True
+        return await query(**kwargs)
+
+    async def rules(*_):
+        return RULES
+
+    async def risk(*_, **kwargs):
+        assert kwargs["remaining"] == D("0.004")
+        if scenario == "amend_revoked":
+            async with factory() as db:
+                config = await db.get(AutopilotConfig, trader_user.id)
+                config.live_authorized_at = None
+                await db.commit()
+        return SimpleNamespace(approved=True)
 
     async def aclose():
         pass
 
     async def resolve(*_, **kwargs):
         assert kwargs["allow_operator_fallback"] is False
-        return SimpleNamespace(cancel_order=cancel, query_order=query, aclose=aclose)
+        return SimpleNamespace(cancel_order=cancel, query_order=query, modify_order=modify, aclose=aclose)
 
     monkeypatch.setattr("aion.services.autopilot.resolve_provider_config", provider)
     monkeypatch.setattr("aion.services.autopilot.read_research", research)
     monkeypatch.setattr(agent_service, "build_inputs", inputs)
     monkeypatch.setattr(agent_service, "build_orchestrator", lambda *_: orchestrator)
     monkeypatch.setattr(trading_tools, "resolve_live_client", resolve)
+    monkeypatch.setattr(order_amendment, "resolve_live_client", resolve)
+    monkeypatch.setattr(order_amendment, "_rules", rules)
+    monkeypatch.setattr(order_amendment, "evaluate_amendment", risk)
     monkeypatch.setattr(gateway, "call", call)
     scope = {
         "user_id": trader_user.id, "mode": "TESTNET", "symbol": "BTCUSDT",
@@ -639,6 +683,35 @@ async def test_reviewed_cancel_runs_under_the_entry_cap(settings, trader_user, m
             queries=[TradingSnapshotQuery(name="get_risk_state")],
         )
     assert gateway.calls == ["chief_decision", "adversarial_review"]
+    if is_amend:
+        result = response[0]["data"]["last_amend_order"]
+        if scenario == "amend_cancel_pending":
+            assert calls == [] and result["outcome"] == "REJECTED"
+            assert result["reason_codes"] == ["CANCELLATION_PENDING"]
+            return
+        if scenario == "amend_revoked":
+            assert calls == ["query"]
+            assert result["outcome"] == "REJECTED"
+            assert result["reason_codes"] == ["LIVE_AUTHORIZATION_REQUIRED"]
+            return
+        if scenario == "amend_recovers":
+            assert result["outcome"] == "PENDING"
+            amended = True
+            worker = ExecutionEngine(SimpleNamespace(query_order=query), factory)
+            assert await worker.recover_pending(user_id=trader_user.id, mode="TESTNET") == 1
+        replay = await order_amendment.amend_agent_order(
+            factory, settings, user_id=trader_user.id, run_id=uuid.UUID(result["request_id"]),
+            action=AmendOrderAction.model_validate(action),
+        )
+        assert replay.outcome == "APPLIED" and replay.order.remaining_quantity == D("0.004")
+        assert calls.count("modify") == 1
+        async with factory() as db:
+            details = await trading_tools.read_agent_trading_tools(
+                db, settings, user_id=trader_user.id, mode=TradingMode.TESTNET, symbol="BTCUSDT",
+                queries=[OrderStatusQuery(name="get_order_status", order_id=order.id)],
+            )
+        assert details[0]["data"]["last_amendment"]["outcome"] == "APPLIED"
+        return
     result = response[0]["data"]["last_cancel_order"]
     if scenario == "veto":
         assert calls == [] and result is None

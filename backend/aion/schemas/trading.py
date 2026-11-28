@@ -5,7 +5,7 @@ import uuid
 from decimal import Decimal
 from typing import Annotated, Any, Literal
 
-from pydantic import Field, field_validator, model_validator
+from pydantic import Field, computed_field, field_validator, model_validator
 
 from aion.schemas.common import AionModel, ORMModel, Price, Qty
 
@@ -273,10 +273,36 @@ class CancelOrderAction(AionModel):
     order_id: uuid.UUID
 
 
+class AmendOrderAction(AmendOrderRequest):
+    name: Literal["amend_order"]
+    order_id: uuid.UUID
+
+
+TradingOrderAction = Annotated[CancelOrderAction | AmendOrderAction, Field(discriminator="name")]
+
+
 class AgentCancelResult(AionModel):
     name: Literal["cancel_order"] = "cancel_order"
     order_id: uuid.UUID
     order: CancelOrderResult | None = None
+    reason_codes: list[str] = Field(default_factory=list)
+
+
+class AgentOrderOut(OrderOut):
+    error_message: str | None = Field(default=None, exclude=True)
+
+    @computed_field
+    @property
+    def remaining_quantity(self) -> Qty:
+        return max(Decimal(0), self.quantity - self.filled_quantity)
+
+
+class AgentAmendResult(AionModel):
+    name: Literal["amend_order"] = "amend_order"
+    order_id: uuid.UUID
+    request_id: uuid.UUID
+    outcome: Literal["APPLIED", "PENDING", "REJECTED", "TERMINAL"]
+    order: AgentOrderOut | None = None
     reason_codes: list[str] = Field(default_factory=list)
 
 

@@ -14,7 +14,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-from aion.schemas.trading import CancelOrderAction, TradingReadQuery
+from aion.schemas.trading import TradingOrderAction, TradingReadQuery
 
 Side = Literal["BUY", "SELL"]
 PositionSide = Literal["LONG", "SHORT"]
@@ -173,7 +173,7 @@ class ChiefDecisionOutput(AgentOutput):
     trade_intent: TradeIntentCandidate | None = None
     watch_plan: EntryPlanCandidate | None = None
     trading_queries: list[TradingReadQuery] = Field(default_factory=list, max_length=3)
-    order_action: CancelOrderAction | None = None
+    order_action: TradingOrderAction | None = None
 
     @model_validator(mode="after")
     def _decision_is_consistent(self) -> ChiefDecisionOutput:

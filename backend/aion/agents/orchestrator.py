@@ -30,7 +30,7 @@ from aion.gateway.base import InvalidModelOutput, ProviderError
 from aion.gateway.budget import BudgetExceeded
 from aion.gateway.circuit import CircuitOpen
 from aion.gateway.gateway import ModelGateway
-from aion.schemas.trading import CancelOrderAction, TradingReadQuery
+from aion.schemas.trading import TradingOrderAction, TradingReadQuery
 
 logger = logging.getLogger(__name__)
 
@@ -50,7 +50,7 @@ class OrchestratorResult:
     watch_plan: EntryPlanCandidate | None = None
     confidence: float | None = None
     adversarial_verdict: str | None = None
-    order_action: CancelOrderAction | None = None
+    order_action: TradingOrderAction | None = None
 
     @property
     def is_trade(self) -> bool:
@@ -131,7 +131,7 @@ class Orchestrator:
 
         capabilities: dict[str, Any] = {"queries_available": read_trading_tools is not None}
         if allow_order_actions:
-            capabilities["actions"] = ["cancel_order"]
+            capabilities["actions"] = ["cancel_order", "amend_order"]
         if read_trading_tools is not None or allow_order_actions:
             ctx = replace(ctx, inputs={**ctx.inputs, "trading_tools": capabilities})
         reasons = await self._run_stage(("chief_decision",), ctx.with_upstream(upstream), sem, outputs)
@@ -288,7 +288,7 @@ class Orchestrator:
         watch_plan: EntryPlanCandidate | None = None,
         confidence: float | None = None,
         adversarial_verdict: str | None = None,
-        order_action: CancelOrderAction | None = None,
+        order_action: TradingOrderAction | None = None,
     ) -> OrchestratorResult:
         unique = list(dict.fromkeys(reasons))
         duration_ms = int((time.perf_counter() - started) * 1000)

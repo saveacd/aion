@@ -10,6 +10,7 @@ from typing import Any
 
 from redis.exceptions import RedisError
 from sqlalchemy import Select, func, select
+from sqlalchemy.dialects.postgresql import distinct_on
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from aion.core.config import Settings, TradingMode
@@ -30,6 +31,7 @@ from aion.schemas.market import TickerOut
 from aion.schemas.trading import (
     AccountOut,
     AgentCancelResult,
+    AgentOrderOut,
     AmendOrderPreview,
     CancelOrderResult,
     FillOut,
@@ -160,7 +162,7 @@ async def agent_controls_block(db: AsyncSession) -> str | None:
     return None
 
 
-async def _agent_cancel_block(
+async def agent_mutation_block(
     db: AsyncSession, settings: Settings, *, user_id: uuid.UUID, mode: str, symbol: str,
 ) -> str | None:
     if mode not in LIVE_MODES or (mode == "MAINNET" and not settings.mainnet_enabled):
@@ -187,7 +189,7 @@ def _agent_cancel_result(order: Order) -> AgentCancelResult:
     )
 
 
-def _agent_entry_orders(user_id: uuid.UUID, mode: str, symbol: str) -> Select[tuple[Order]]:
+def agent_entry_orders(user_id: uuid.UUID, mode: str, symbol: str) -> Select[tuple[Order]]:
     return (
         select(Order).join(TradeIntent, TradeIntent.id == Order.intent_id)
         .join(AgentRun, AgentRun.id == TradeIntent.run_id).where(
@@ -202,8 +204,16 @@ def _agent_entry_orders(user_id: uuid.UUID, mode: str, symbol: str) -> Select[tu
 
 
 async def has_working_agent_entry(db: AsyncSession, *, user_id: uuid.UUID, mode: str, symbol: str) -> bool:
-    working = _agent_entry_orders(user_id, mode, symbol).where(Order.status.in_(LIVE_ORDER_STATUSES))
+    working = agent_entry_orders(user_id, mode, symbol).where(Order.status.in_(LIVE_ORDER_STATUSES))
     return bool(await db.scalar(select(working.exists())))
+
+
+async def pending_agent_cancel(db: AsyncSession, order_id: uuid.UUID) -> bool:
+    request = select(OrderEvent.id).where(
+        OrderEvent.order_id == order_id, OrderEvent.event_type == "AGENT_CANCEL_REQUEST",
+        OrderEvent.payload["aborted"].as_boolean().is_(False),
+    )
+    return bool(await db.scalar(select(request.exists())))
 
 
 async def cancel_agent_order(
@@ -219,7 +229,7 @@ async def cancel_agent_order(
     """Cancel an autopilot entry once and query the exchange on subsequent calls."""
     async with session_factory() as db:
         order = await db.scalar(
-            _agent_entry_orders(user_id, mode, symbol).where(Order.id == order_id).with_for_update(of=Order)
+            agent_entry_orders(user_id, mode, symbol).where(Order.id == order_id).with_for_update(of=Order)
         )
         if order is None:
             return AgentCancelResult(order_id=order_id, reason_codes=["ORDER_NOT_FOUND"])
@@ -227,18 +237,14 @@ async def cancel_agent_order(
             return _agent_cancel_result(order)
 
         scope = {"user_id": user_id, "mode": mode, "symbol": symbol}
-        reason = await _agent_cancel_block(db, settings, **scope)
+        reason = await agent_mutation_block(db, settings, **scope)
         if reason is not None:
             return AgentCancelResult(order_id=order_id, reason_codes=[reason])
         if order.status not in LIVE_ORDER_STATUSES:
             return AgentCancelResult(order_id=order_id, reason_codes=["ORDER_NOT_CANCELLABLE"])
 
-        previous = await db.scalar(select(OrderEvent.id).where(
-            OrderEvent.order_id == order.id, OrderEvent.event_type == "AGENT_CANCEL_REQUEST",
-            OrderEvent.payload["aborted"].as_boolean().is_(False),
-        ).limit(1))
         claim = None
-        if previous is None and order.status not in {OrderState.UNKNOWN, OrderState.CANCEL_PENDING}:
+        if order.status not in {OrderState.UNKNOWN, OrderState.CANCEL_PENDING} and not await pending_agent_cancel(db, order.id):
             claim = OrderEvent(
                 order_id=order.id, event_type="AGENT_CANCEL_REQUEST", from_status=order.status,
                 payload={"run_id": str(run_id), "aborted": False},
@@ -248,7 +254,7 @@ async def cancel_agent_order(
             await db.refresh(order, with_for_update=True)
             if order.status in TERMINAL_STATES:
                 return _agent_cancel_result(order)
-            reason = await _agent_cancel_block(db, settings, **scope)
+            reason = await agent_mutation_block(db, settings, **scope)
             if order.status not in LIVE_ORDER_STATUSES:
                 reason = "ORDER_NOT_CANCELLABLE"
 
@@ -505,9 +511,28 @@ async def get_risk_state(
 
 
 def _agent_order(order: OrderOut) -> dict[str, Any]:
-    data = order.model_dump(mode="json", exclude={"events", "fills", "error_message"})
-    data["remaining_quantity"] = format(max(Decimal(0), order.quantity - order.filled_quantity), "f")
-    return data
+    return AgentOrderOut.model_validate(order).model_dump(mode="json")
+
+
+async def _latest_amendment(db: AsyncSession, order_id: uuid.UUID) -> dict[str, Any] | None:
+    events = select(OrderEvent).where(OrderEvent.order_id == order_id)
+    claim = await db.scalar(
+        events.where(OrderEvent.event_type == "AMEND_REQUEST")
+        .order_by(OrderEvent.created_at.desc(), OrderEvent.id.desc()).limit(1)
+    )
+    if claim is None:
+        return None
+    request_id = claim.payload["request_id"]
+    result = await db.scalar(
+        events.where(
+            OrderEvent.event_type == "AMEND_RESULT", OrderEvent.payload["request_id"].as_string() == request_id,
+        ).order_by(OrderEvent.created_at.desc(), OrderEvent.id.desc()).limit(1)
+    )
+    return {
+        "request_id": request_id, "price": claim.payload["price"], "quantity": claim.payload["quantity"],
+        "outcome": result.payload["outcome"] if result is not None else "PENDING",
+        "reason_codes": result.payload["reason_codes"] if result is not None else ["EXCHANGE_OUTCOME_UNCONFIRMED"],
+    }
 
 
 async def _latest_agent_entry(
@@ -600,6 +625,7 @@ async def read_agent_trading_tools(
                 reason_code = exc.code.value
             else:
                 data = _agent_order(order)
+                data["last_amendment"] = await _latest_amendment(db, order.id)
         elif query.name == "get_fills":
             fills, total = await get_fills(
                 db, user_id=user_id, mode=mode, symbol=symbol, order_id=query.order_id, limit=5,
@@ -609,13 +635,17 @@ async def read_agent_trading_tools(
             state = await get_risk_state(db, settings, user_id=user_id, mode=mode)
             data = state.model_dump(mode="json")
             data["last_place_order"] = await _latest_agent_entry(db, user_id=user_id, mode=mode, symbol=symbol)
-            data["last_cancel_order"] = await db.scalar(
+            tool = AgentMessage.structured["name"].as_string()
+            reports = await db.scalars(
                 select(AgentMessage.structured).join(AgentRun).where(
                     AgentRun.user_id == user_id, AgentRun.mode == mode.value, AgentRun.symbol == symbol,
                     AgentRun.trigger == "autopilot", AgentMessage.agent_name == "trading_tools",
-                    AgentMessage.structured["name"].as_string() == "cancel_order",
-                ).order_by(AgentMessage.created_at.desc(), AgentMessage.id.desc()).limit(1)
+                    tool.in_(("cancel_order", "amend_order")),
+                ).ext(distinct_on(tool)).order_by(tool, AgentMessage.created_at.desc(), AgentMessage.id.desc())
             )
+            latest = {report["name"]: report for report in reports}
+            data["last_cancel_order"] = latest.get("cancel_order")
+            data["last_amend_order"] = latest.get("amend_order")
         results.append({"name": query.name, "data": data, "reason_code": reason_code})
     return results
 

@@ -69,6 +69,10 @@ CHIEF_DECISION_PROMPT = f"""
 - trading_tools.actions 包含 cancel_order 时，可基于已知本地 order_id 提议撤销本账户托管的入场委托。
   输出 decision=NO_TRADE、reason 及 order_action（name=cancel_order、order_id），其余提案字段留空。
   撤单提案仍需审查和执行。get_risk_state 的 last_cancel_order 是上次执行回报，当前状态以订单账本为准。
+- trading_tools.actions 包含 amend_order 时，可用同样的 NO_TRADE 格式，提交
+  order_action（name=amend_order、order_id、price、quantity），仅限本账户未终结的托管 GTC 入场限价单。
+  quantity 是含已成交量的总委托量。提案须保持报价与风险约束，执行前重新风控。
+  get_risk_state 的 last_amend_order 是上次回报。PENDING 时通过 get_order_status.last_amendment 核对后续结果。
 - 数据不足、信号冲突或置信度不足时应倾向 NO_TRADE。
 - 你无权绕过风控，也不得声称已执行任何订单。
 - 输入中的 learning 字段是本账户过去模拟交易的真实结果统计与服务器提炼的经验教训：
