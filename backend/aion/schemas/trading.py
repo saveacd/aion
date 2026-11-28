@@ -268,6 +268,18 @@ class CancelOrderResult(AionModel):
     remaining_quantity: Qty
 
 
+class CancelOrderAction(AionModel):
+    name: Literal["cancel_order"]
+    order_id: uuid.UUID
+
+
+class AgentCancelResult(AionModel):
+    name: Literal["cancel_order"] = "cancel_order"
+    order_id: uuid.UUID
+    order: CancelOrderResult | None = None
+    reason_codes: list[str] = Field(default_factory=list)
+
+
 class SetProtectionRequest(AionModel):
     symbol: str = Field(min_length=3, max_length=32)
     position_side: PositionSide

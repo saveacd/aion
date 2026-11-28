@@ -548,6 +548,29 @@ def test_binance_modify_limit_uses_signed_put_and_never_replays_ambiguous_write(
     assert calls == ["PUT", "PUT"]
 
 
+def test_binance_cancel_never_replays_ambiguous_write() -> None:
+    import httpx
+
+    from aion.exchange.client import BinanceFuturesClient
+
+    calls = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(request.method)
+        return httpx.Response(503, json={"code": -1007, "msg": "execution status unknown"})
+
+    async def scenario() -> None:
+        client = BinanceFuturesClient("test-key", "test-secret", transport=httpx.MockTransport(handler))
+        try:
+            with pytest.raises(BinanceAPIError):
+                await client.cancel_order(symbol="BTCUSDT", order_id="42")
+        finally:
+            await client.aclose()
+
+    run(scenario())
+    assert calls == ["DELETE"]
+
+
 @pytest.mark.asyncio(loop_scope="session")
 @pytest.mark.parametrize("case", ["wrong_position", "wrong_type", "wrong_trigger", "not_reducing", "missing"])
 async def test_live_protection_requires_match_and_can_replace_missing_order(

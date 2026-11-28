@@ -45,7 +45,6 @@ from aion.models import (
     PaperPosition,
     RiskDecision,
     TradeIntent,
-    TradingControlState,
 )
 from aion.models.base import utcnow
 from aion.risk.service import evaluate_intent
@@ -54,7 +53,12 @@ from aion.services.learning import close_due_positions_and_record, maybe_distill
 from aion.services.live_trading import LIVE_MODES
 from aion.services.market_research import RESEARCH_MAX_AGE_SECONDS, read_research, recent
 from aion.services.market_stream import latest_price
-from aion.services.trading_tools import place_order
+from aion.services.trading_tools import (
+    agent_controls_block,
+    cancel_agent_order,
+    has_working_agent_entry,
+    place_order,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -256,7 +260,7 @@ async def _consume_watch_triggers(
     Triggered and expired plans are removed so each plan fires at most once.
     """
     async with session_factory() as db:
-        if await _controls_block(db) is not None:
+        if await agent_controls_block(db) is not None:
             return {}
         configs = (
             await db.execute(
@@ -405,19 +409,6 @@ async def _clear_watch_plan(
             await db.commit()
 
 
-async def _controls_block(db: AsyncSession) -> str | None:
-    control = await db.get(TradingControlState, 1)
-    if control is None:
-        return None
-    if control.emergency_stop:
-        return "EMERGENCY_STOP"
-    if control.pause_ai:
-        return "AI_PAUSED"
-    if control.stop_new_trades:
-        return "STOP_NEW_TRADES"
-    return None
-
-
 async def run_user_cycle(
     session_factory: async_sessionmaker[AsyncSession],
     settings: Settings,
@@ -434,7 +425,7 @@ async def run_user_cycle(
         cfg = await db.get(AutopilotConfig, user_id)
         if cfg is None or not cfg.enabled:
             return
-        blocked = await _controls_block(db)
+        blocked = await agent_controls_block(db)
         if blocked is not None:
             cfg.last_error = f"已暂停：{blocked}"
             await db.commit()
@@ -563,6 +554,7 @@ async def _analyze_symbol(
 ) -> bool:
     """Analyze one symbol and maybe place one paper trade. Returns True when an
     order was filled."""
+    allow_order_actions = auto_execute and mode in LIVE_MODES
     async with session_factory() as db:
         position_model = PaperPosition if mode == "PAPER" else LivePosition
         position_query = select(position_model.id).where(
@@ -572,8 +564,10 @@ async def _analyze_symbol(
         if mode != "PAPER":
             position_query = position_query.where(LivePosition.mode == mode)
         open_position = await db.scalar(position_query.limit(1))
-    if open_position is None and not allow_entry:
-        return False
+        if open_position is None and not allow_entry and (
+            not allow_order_actions or not await has_working_agent_entry(db, user_id=user_id, mode=mode, symbol=symbol)
+        ):
+            return False
     kind = str(open_position) if open_position else "watch" if watch_triggered else "entry"
     key = f"aion:user-decision:{user_id}:{mode}:{symbol}:{interval}:{research['version']}:{kind}"
     if not await get_redis().set(key, "1", nx=True, ex=RESEARCH_MAX_AGE_SECONDS):
@@ -599,11 +593,22 @@ async def _analyze_symbol(
         max_holding_minutes=max_holding_minutes,
         market_research=research,
         mode=mode,
+        allow_order_actions=allow_order_actions,
     )
-    if (
-        result is None or open_position is not None
-        or not recent(research["as_of"], max_age=RESEARCH_MAX_AGE_SECONDS)
-    ):
+    if result is None or not recent(research["as_of"], max_age=RESEARCH_MAX_AGE_SECONDS):
+        return False
+
+    if result.order_action is not None:
+        if allow_order_actions and float(result.confidence or 0) >= min_confidence:
+            feedback = await cancel_agent_order(
+                session_factory, settings, user_id=user_id, mode=mode, symbol=symbol,
+                run_id=run_id, order_id=result.order_action.order_id,
+            )
+            await recorder.record_message(
+                run_id=run_id, agent_name="trading_tools", output=feedback,
+            )
+        return False
+    if open_position is not None or not allow_entry:
         return False
 
     # 日内抓点：AI 暂不入场但给出了等待区时，交给实时行情监视。

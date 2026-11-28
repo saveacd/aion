@@ -30,7 +30,7 @@ from aion.gateway.base import InvalidModelOutput, ProviderError
 from aion.gateway.budget import BudgetExceeded
 from aion.gateway.circuit import CircuitOpen
 from aion.gateway.gateway import ModelGateway
-from aion.schemas.trading import TradingReadQuery
+from aion.schemas.trading import CancelOrderAction, TradingReadQuery
 
 logger = logging.getLogger(__name__)
 
@@ -50,6 +50,7 @@ class OrchestratorResult:
     watch_plan: EntryPlanCandidate | None = None
     confidence: float | None = None
     adversarial_verdict: str | None = None
+    order_action: CancelOrderAction | None = None
 
     @property
     def is_trade(self) -> bool:
@@ -102,6 +103,7 @@ class Orchestrator:
     async def analyze(
         self, ctx: AgentContext, *, shared_research: dict[str, Any] | None = None,
         read_trading_tools: Callable[[Sequence[TradingReadQuery]], Awaitable[list[dict[str, Any]]]] | None = None,
+        allow_order_actions: bool = False,
     ) -> OrchestratorResult:
         started = time.perf_counter()
         outputs: dict[str, AgentOutput] = {}
@@ -127,8 +129,11 @@ class Orchestrator:
 
         upstream = dict(shared_research) if shared_research is not None else _dump(outputs)
 
-        if read_trading_tools is not None:
-            ctx = replace(ctx, inputs={**ctx.inputs, "trading_tools": {"queries_available": True}})
+        capabilities: dict[str, Any] = {"queries_available": read_trading_tools is not None}
+        if allow_order_actions:
+            capabilities["actions"] = ["cancel_order"]
+        if read_trading_tools is not None or allow_order_actions:
+            ctx = replace(ctx, inputs={**ctx.inputs, "trading_tools": capabilities})
         reasons = await self._run_stage(("chief_decision",), ctx.with_upstream(upstream), sem, outputs)
         chief = cast(ChiefDecisionOutput | None, outputs.get("chief_decision"))
         if chief is not None and chief.trading_queries:
@@ -137,7 +142,7 @@ class Orchestrator:
             else:
                 findings = await read_trading_tools(chief.trading_queries)
                 ctx = replace(ctx, inputs={
-                    **ctx.inputs, "trading_tools": {"queries_available": False, "results": findings},
+                    **ctx.inputs, "trading_tools": {**capabilities, "queries_available": False, "results": findings},
                 })
                 del outputs["chief_decision"]
                 reasons = await self._run_stage(("chief_decision",), ctx.with_upstream(upstream), sem, outputs)
@@ -171,6 +176,15 @@ class Orchestrator:
                 started,
                 confidence=chief.confidence,
                 adversarial_verdict=verdict,
+            )
+
+        if chief.order_action is not None:
+            eligible = allow_order_actions and chief.confidence >= self.min_trade_confidence
+            return await self._finalize(
+                ctx, outputs, Decision.NO_TRADE.value, False,
+                [chief.reason if eligible and chief.reason else "order_action_blocked"], started,
+                confidence=chief.confidence, adversarial_verdict=verdict,
+                order_action=chief.order_action if eligible else None,
             )
 
         if ctx.inputs.get("managed_positions"):
@@ -274,6 +288,7 @@ class Orchestrator:
         watch_plan: EntryPlanCandidate | None = None,
         confidence: float | None = None,
         adversarial_verdict: str | None = None,
+        order_action: CancelOrderAction | None = None,
     ) -> OrchestratorResult:
         unique = list(dict.fromkeys(reasons))
         duration_ms = int((time.perf_counter() - started) * 1000)
@@ -308,6 +323,7 @@ class Orchestrator:
             watch_plan=watch_plan,
             confidence=confidence,
             adversarial_verdict=adversarial_verdict,
+            order_action=order_action,
         )
 
     async def _run_cost(self, run_id: uuid.UUID) -> Decimal:

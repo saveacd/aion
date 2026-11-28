@@ -491,12 +491,12 @@ class ExecutionEngine:
             await session.commit()
             return order
 
-    async def cancel_in_session(self, session: Any, order: Order) -> None:
+    async def cancel_in_session(self, session: Any, order: Order, *, confirm_only: bool = False) -> None:
         """Cancel a locked order and persist exchange evidence with the caller's audit."""
         current = _state_of(order)
         if current in TERMINAL_STATES:
             return
-        if current in (OrderState.UNKNOWN, OrderState.CANCEL_PENDING):
+        if confirm_only or current in (OrderState.UNKNOWN, OrderState.CANCEL_PENDING):
             await self._confirm_cancel(session, order, "CANCEL_RECHECK")
             return
         if not can_transition(current, OrderState.CANCEL_PENDING):

@@ -2,8 +2,8 @@
 
 * Signing is delegated to :mod:`aion.exchange.signing`; the secret is held in
   a private attribute and never appears in ``repr``/log output.
-* Rate limits are tracked from ``X-MBX-USED-WEIGHT-1M`` and 429/418/5xx are
-  retried with bounded exponential backoff (1s → 2s → 4s, at most 3 retries).
+* Rate limits are tracked from ``X-MBX-USED-WEIGHT-1M``. Requests eligible
+  for retry use bounded exponential backoff (1s → 2s → 4s, at most 3 retries).
 * ``-1021`` (timestamp outside recvWindow) triggers one server-time resync and
   a single re-signed retry.
 * A ``transport`` can be injected so tests run entirely offline.
@@ -173,10 +173,9 @@ class BinanceFuturesClient(MarketAPI, AccountAPI, OrdersAPI):
 
             self._record_weight(response)
             payload = self._decode(response, method, path)
-            # An ambiguous placement or amendment needs an order lookup.
-            # Replaying the write can alter exposure or queue priority.
+            # The execution engine confirms ambiguous writes by order lookup.
             order_write = (
-                method.upper() in {"POST", "PUT"}
+                method.upper() in {"POST", "PUT", "DELETE"}
                 and path in {"/fapi/v1/order", "/fapi/v1/batchOrders"}
             )
 

@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
 import datetime as dt
+import uuid
 from decimal import Decimal
 
 import pytest
@@ -455,7 +457,7 @@ async def test_live_cycle_persists_entry_evidence_for_agent(settings, trader_use
 
     async def analyze(**kwargs):
         assert kwargs["mode"] == "TESTNET"
-        return SimpleNamespace(watch_plan=None, is_trade=True, confidence=0.9,
+        return SimpleNamespace(watch_plan=None, order_action=None, is_trade=True, confidence=0.9,
                                trade_intent=TradeIntentCandidate.model_validate(CHIEF_TRADE["trade_intent"]))
 
     async def risk(db, intent):
@@ -519,3 +521,131 @@ async def test_live_cycle_persists_entry_evidence_for_agent(settings, trader_use
             "FILLED": D(0), "PARTIALLY_FILLED": D("0.006"), "UNKNOWN": D("0.010"),
         }[outcome]
     assert await get_redis().get(f"aion:mainnet:armed:{trader_user.id}") is None
+
+
+@pytest.mark.parametrize("scenario", ["confirmed", "veto", "revoked", "restart"])
+async def test_reviewed_cancel_runs_under_the_entry_cap(settings, trader_user, monkeypatch, scenario):
+    from types import SimpleNamespace
+
+    from test_orchestrator import ADVERSARIAL_VETO, CHIEF_NO_TRADE, all_payloads, build
+
+    from aion.core.config import TradingMode
+    from aion.exchange.errors import ExchangeTimeout
+    from aion.exchange.orders import OrderAck
+    from aion.models.agent import AgentRun
+    from aion.schemas.trading import TradingSnapshotQuery
+    from aion.services import agent_service, trading_tools
+
+    factory = get_sessionmaker()
+    async with factory() as db:
+        old_run = AgentRun(
+            user_id=trader_user.id, symbol="BTCUSDT", interval="15m", trigger="autopilot", mode="TESTNET",
+        )
+        db.add(old_run)
+        await db.flush()
+        intent = TradeIntent(
+            user_id=trader_user.id, run_id=old_run.id, intent_key="pending-entry",
+            symbol="BTCUSDT", side="BUY", position_side="LONG",
+            expires_at=utcnow() + dt.timedelta(minutes=5), mode="TESTNET",
+        )
+        db.add(intent)
+        await db.flush()
+        order = Order(
+            user_id=trader_user.id, intent_id=intent.id, client_order_id="working-entry", symbol="BTCUSDT",
+            side="BUY", order_type="LIMIT", status="PARTIALLY_FILLED", quantity=D("0.010"),
+            filled_quantity=D("0.004"), mode="TESTNET",
+        )
+        db.add_all([order, AutopilotConfig(
+            user_id=trader_user.id, enabled=True, auto_execute=True, execution_mode="TESTNET",
+            symbols=["BTCUSDT"], live_authorized_at=utcnow(), max_trades_per_day=1,
+            trades_today=1, trades_today_date=utcnow().date(),
+        )])
+        await db.commit()
+    payloads = all_payloads()
+    payloads["chief_decision"] = {
+        **CHIEF_NO_TRADE, "reason": "entry setup expired",
+        "order_action": {"name": "cancel_order", "order_id": str(order.id)},
+    }
+    if scenario == "veto":
+        payloads["adversarial_review"] = ADVERSARIAL_VETO
+    orchestrator, gateway = build(payloads)
+    original_call = gateway.call
+    calls = []
+
+    async def call(role, *args, **kwargs):
+        if role == "adversarial_review" and scenario == "revoked":
+            async with factory() as db:
+                config = await db.get(AutopilotConfig, trader_user.id)
+                config.live_authorized_at = None
+                await db.commit()
+        return await original_call(role, *args, **kwargs)
+
+    async def provider(*_):
+        return object()
+
+    async def research(_):
+        return {
+            "version": str(trader_user.id), "as_of": utcnow().isoformat(),
+            "inputs": {"interval": "15m"}, "conclusions": {},
+        }
+
+    async def inputs(*_, **__):
+        return {"managed_positions": [{"symbol": "BTCUSDT", "side": "LONG"}]}
+
+    async def cancel(**kwargs):
+        assert kwargs["client_order_id"] == "working-entry"
+        calls.append("cancel")
+        if scenario == "restart":
+            raise asyncio.CancelledError
+        raise ExchangeTimeout("cancel response lost")
+
+    async def query(**kwargs):
+        calls.append("query")
+        return OrderAck(
+            symbol="BTCUSDT", status="CANCELED", side="BUY", order_type="LIMIT", executed_qty=D("0.004"),
+        )
+
+    async def aclose():
+        pass
+
+    async def resolve(*_, **kwargs):
+        assert kwargs["allow_operator_fallback"] is False
+        return SimpleNamespace(cancel_order=cancel, query_order=query, aclose=aclose)
+
+    monkeypatch.setattr("aion.services.autopilot.resolve_provider_config", provider)
+    monkeypatch.setattr("aion.services.autopilot.read_research", research)
+    monkeypatch.setattr(agent_service, "build_inputs", inputs)
+    monkeypatch.setattr(agent_service, "build_orchestrator", lambda *_: orchestrator)
+    monkeypatch.setattr(trading_tools, "resolve_live_client", resolve)
+    monkeypatch.setattr(gateway, "call", call)
+    scope = {
+        "user_id": trader_user.id, "mode": "TESTNET", "symbol": "BTCUSDT",
+        "run_id": old_run.id, "order_id": order.id,
+    }
+    if scenario == "restart":
+        with pytest.raises(asyncio.CancelledError):
+            await run_user_cycle(factory, settings, trader_user.id)
+        for unrelated in [{"user_id": uuid.uuid4()}, {"mode": "MAINNET"}, {"symbol": "ETHUSDT"}]:
+            blocked = await trading_tools.cancel_agent_order(factory, settings, **(scope | unrelated))
+            assert blocked.reason_codes == ["ORDER_NOT_FOUND"] and blocked.order is None
+        recovered = await trading_tools.cancel_agent_order(factory, settings, **scope)
+        assert recovered.order is not None and recovered.order.canceled
+        assert calls == ["cancel", "query"]
+        return
+    await run_user_cycle(factory, settings, trader_user.id)
+    async with factory() as db:
+        response = await trading_tools.read_agent_trading_tools(
+            db, settings, user_id=trader_user.id, mode=TradingMode.TESTNET, symbol="BTCUSDT",
+            queries=[TradingSnapshotQuery(name="get_risk_state")],
+        )
+    assert gateway.calls == ["chief_decision", "adversarial_review"]
+    result = response[0]["data"]["last_cancel_order"]
+    if scenario == "veto":
+        assert calls == [] and result is None
+    elif scenario == "revoked":
+        assert calls == [] and result["reason_codes"] == ["LIVE_AUTHORIZATION_REQUIRED"]
+    else:
+        assert calls == ["cancel", "query"]
+        assert result["order"]["status"] == "CANCELED"
+        assert D(result["order"]["filled_quantity"]) == D("0.004")
+        assert D(result["order"]["remaining_quantity"]) == D("0.006")

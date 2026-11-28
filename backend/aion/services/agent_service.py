@@ -676,6 +676,7 @@ async def run_analysis(
     max_holding_minutes: int | None = None,
     mode: str = "PAPER",
     market_research: dict[str, Any] | None = None,
+    allow_order_actions: bool = False,
 ) -> OrchestratorResult | None:
     """Execute one cycle end to end. Returns None when the run could not start."""
     from aion.services.market_research import read_research
@@ -728,6 +729,7 @@ async def run_analysis(
             orchestrator.analyze(
                 ctx, shared_research=market_research["conclusions"],
                 read_trading_tools=read_trading_tools,
+                allow_order_actions=allow_order_actions and read_trading_tools is not None,
             ),
             timeout=max(timeout_seconds, 30),
         )

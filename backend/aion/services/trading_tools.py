@@ -9,7 +9,7 @@ from decimal import Decimal
 from typing import Any
 
 from redis.exceptions import RedisError
-from sqlalchemy import func, select
+from sqlalchemy import Select, func, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from aion.core.config import Settings, TradingMode
@@ -20,8 +20,8 @@ from aion.execution.engine import ExecutionEngine, ExecutionError
 from aion.execution.reconcile import LIVE_ORDER_STATUSES
 from aion.execution.state import TERMINAL_STATES, OrderState
 from aion.models.account import AccountSnapshot, PositionSnapshot, TradingControlState
-from aion.models.agent import AgentRun
-from aion.models.autopilot import LivePosition
+from aion.models.agent import AgentMessage, AgentRun
+from aion.models.autopilot import AutopilotConfig, LivePosition
 from aion.models.base import utcnow
 from aion.models.market import MarketSnapshot
 from aion.models.trading import Fill, Order, OrderEvent, RiskDecision, TradeIntent
@@ -29,7 +29,9 @@ from aion.risk.service import snapshot_status
 from aion.schemas.market import TickerOut
 from aion.schemas.trading import (
     AccountOut,
+    AgentCancelResult,
     AmendOrderPreview,
+    CancelOrderResult,
     FillOut,
     OrderDetail,
     OrderEventOut,
@@ -143,6 +145,130 @@ async def cancel_order(
     finally:
         await client.aclose()
     return order
+
+
+async def agent_controls_block(db: AsyncSession) -> str | None:
+    control = await db.get(TradingControlState, 1, populate_existing=True)
+    if control is None:
+        return None
+    if control.emergency_stop:
+        return "EMERGENCY_STOP"
+    if control.pause_ai:
+        return "AI_PAUSED"
+    if control.stop_new_trades:
+        return "STOP_NEW_TRADES"
+    return None
+
+
+async def _agent_cancel_block(
+    db: AsyncSession, settings: Settings, *, user_id: uuid.UUID, mode: str, symbol: str,
+) -> str | None:
+    if mode not in LIVE_MODES or (mode == "MAINNET" and not settings.mainnet_enabled):
+        return "TRADING_MODE_UNAVAILABLE"
+    config = await db.get(AutopilotConfig, user_id, populate_existing=True)
+    if (
+        config is None or not config.enabled or not config.auto_execute or config.live_authorized_at is None
+        or config.execution_mode != mode or symbol not in {s.upper() for s in config.symbols or []}
+    ):
+        return "LIVE_AUTHORIZATION_REQUIRED"
+    return await agent_controls_block(db)
+
+
+def _agent_cancel_result(order: Order) -> AgentCancelResult:
+    return AgentCancelResult(
+        order_id=order.id,
+        order=CancelOrderResult(
+            order_id=order.id, canceled=order.status == OrderState.CANCELED,
+            client_order_id=order.client_order_id, exchange_order_id=order.exchange_order_id,
+            status=order.status, filled_quantity=order.filled_quantity,
+            remaining_quantity=max(Decimal(0), order.quantity - order.filled_quantity),
+        ),
+        reason_codes=["EXCHANGE_OUTCOME_UNCONFIRMED"] if order.status not in TERMINAL_STATES else [],
+    )
+
+
+def _agent_entry_orders(user_id: uuid.UUID, mode: str, symbol: str) -> Select[tuple[Order]]:
+    return (
+        select(Order).join(TradeIntent, TradeIntent.id == Order.intent_id)
+        .join(AgentRun, AgentRun.id == TradeIntent.run_id).where(
+            Order.user_id == user_id, Order.mode == mode, Order.symbol == symbol,
+            Order.purpose == "ENTRY", Order.reduce_only.is_(False),
+            TradeIntent.user_id == user_id, TradeIntent.mode == mode, TradeIntent.symbol == symbol,
+            TradeIntent.intent_type == "ENTRY",
+            AgentRun.user_id == user_id, AgentRun.mode == mode, AgentRun.symbol == symbol,
+            AgentRun.trigger == "autopilot",
+        )
+    )
+
+
+async def has_working_agent_entry(db: AsyncSession, *, user_id: uuid.UUID, mode: str, symbol: str) -> bool:
+    working = _agent_entry_orders(user_id, mode, symbol).where(Order.status.in_(LIVE_ORDER_STATUSES))
+    return bool(await db.scalar(select(working.exists())))
+
+
+async def cancel_agent_order(
+    session_factory: async_sessionmaker[AsyncSession],
+    settings: Settings,
+    *,
+    user_id: uuid.UUID,
+    mode: str,
+    symbol: str,
+    run_id: uuid.UUID,
+    order_id: uuid.UUID,
+) -> AgentCancelResult:
+    """Cancel an autopilot entry once and query the exchange on subsequent calls."""
+    async with session_factory() as db:
+        order = await db.scalar(
+            _agent_entry_orders(user_id, mode, symbol).where(Order.id == order_id).with_for_update(of=Order)
+        )
+        if order is None:
+            return AgentCancelResult(order_id=order_id, reason_codes=["ORDER_NOT_FOUND"])
+        if order.status in TERMINAL_STATES:
+            return _agent_cancel_result(order)
+
+        scope = {"user_id": user_id, "mode": mode, "symbol": symbol}
+        reason = await _agent_cancel_block(db, settings, **scope)
+        if reason is not None:
+            return AgentCancelResult(order_id=order_id, reason_codes=[reason])
+        if order.status not in LIVE_ORDER_STATUSES:
+            return AgentCancelResult(order_id=order_id, reason_codes=["ORDER_NOT_CANCELLABLE"])
+
+        previous = await db.scalar(select(OrderEvent.id).where(
+            OrderEvent.order_id == order.id, OrderEvent.event_type == "AGENT_CANCEL_REQUEST",
+            OrderEvent.payload["aborted"].as_boolean().is_(False),
+        ).limit(1))
+        claim = None
+        if previous is None and order.status not in {OrderState.UNKNOWN, OrderState.CANCEL_PENDING}:
+            claim = OrderEvent(
+                order_id=order.id, event_type="AGENT_CANCEL_REQUEST", from_status=order.status,
+                payload={"run_id": str(run_id), "aborted": False},
+            )
+            db.add(claim)
+            await db.commit()
+            await db.refresh(order, with_for_update=True)
+            if order.status in TERMINAL_STATES:
+                return _agent_cancel_result(order)
+            reason = await _agent_cancel_block(db, settings, **scope)
+            if order.status not in LIVE_ORDER_STATUSES:
+                reason = "ORDER_NOT_CANCELLABLE"
+
+        client = None
+        if reason is None:
+            client = await resolve_live_client(db, settings, user_id, mode, allow_operator_fallback=False)
+            if client is None:
+                reason = "EXCHANGE_ACCOUNT_UNAVAILABLE"
+        if client is None:
+            if claim is not None:
+                claim.payload = {**claim.payload, "aborted": True, "reason_code": reason}
+                await db.commit()
+            return AgentCancelResult(order_id=order_id, reason_codes=[reason or "EXCHANGE_ACCOUNT_UNAVAILABLE"])
+
+        try:
+            await ExecutionEngine(client, session_factory).cancel_in_session(db, order, confirm_only=claim is None)
+            await db.commit()
+            return _agent_cancel_result(order)
+        finally:
+            await client.aclose()
 
 
 async def get_order_status(
@@ -483,6 +609,13 @@ async def read_agent_trading_tools(
             state = await get_risk_state(db, settings, user_id=user_id, mode=mode)
             data = state.model_dump(mode="json")
             data["last_place_order"] = await _latest_agent_entry(db, user_id=user_id, mode=mode, symbol=symbol)
+            data["last_cancel_order"] = await db.scalar(
+                select(AgentMessage.structured).join(AgentRun).where(
+                    AgentRun.user_id == user_id, AgentRun.mode == mode.value, AgentRun.symbol == symbol,
+                    AgentRun.trigger == "autopilot", AgentMessage.agent_name == "trading_tools",
+                    AgentMessage.structured["name"].as_string() == "cancel_order",
+                ).order_by(AgentMessage.created_at.desc(), AgentMessage.id.desc()).limit(1)
+            )
         results.append({"name": query.name, "data": data, "reason_code": reason_code})
     return results
 
