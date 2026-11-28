@@ -576,6 +576,7 @@ def test_binance_cancel_never_replays_ambiguous_write() -> None:
 async def test_live_protection_requires_match_and_can_replace_missing_order(
     admin_user, db_session, monkeypatch, case,
 ) -> None:
+    from aion.core.db import get_sessionmaker
     from aion.services.live_trading import ensure_protection
 
     position = LivePosition(
@@ -584,11 +585,13 @@ async def test_live_protection_requires_match_and_can_replace_missing_order(
         sl_order_id="old-stop",
     )
     prefix = f"aion-sl-{position.id.hex[:20]}"
+    db_session.add(position)
     db_session.add(Order(
         user_id=admin_user.id, client_order_id=prefix, exchange_order_id="old-stop", symbol="BTCUSDT",
         side="SELL", order_type="STOP_MARKET", purpose="PROTECTIVE", quantity=D("0"),
         status="CANCELED", mode="TESTNET",
     ))
+    await db_session.commit()
     broker = FakeBroker()
     if case != "missing":
         broker.open_orders_result = [OrderAck(
@@ -611,8 +614,8 @@ async def test_live_protection_requires_match_and_can_replace_missing_order(
         )
 
     monkeypatch.setattr(broker, "new_order", place)
-    await ensure_protection(broker, db_session, position)
-    await db_session.commit()
+    await ensure_protection(broker, get_sessionmaker(), position.id)
+    await db_session.refresh(position)
     if case == "missing":
         assert position.protection_status == "ACTIVE" and position.sl_order_id == "replacement"
         assert broker.new_order_calls == 1
@@ -621,6 +624,79 @@ async def test_live_protection_requires_match_and_can_replace_missing_order(
         assert position.protection_status == "MISSING" and position.sl_order_id == "old-stop"
         assert "参数不匹配" in position.last_error
         assert broker.new_order_calls == 0
+
+
+@pytest.mark.asyncio(loop_scope="session")
+@pytest.mark.parametrize("exchange_status", ["NEW", "FILLED"])
+async def test_managed_protection_recovers_request_after_worker_stops(
+    trader_user, db_session, settings, monkeypatch, exchange_status,
+):
+    from aion.core.db import get_sessionmaker
+    from aion.services import live_trading
+
+    factory = get_sessionmaker()
+    position = LivePosition(
+        user_id=trader_user.id, mode="TESTNET", symbol="BTCUSDT", position_side="LONG",
+        quantity=D("0.01"), entry_price=D("20000"), stop_loss=D("19000"),
+    )
+    db_session.add(position)
+    await db_session.commit()
+    position_id = position.id
+    client_ids = []
+    exchange_available = False
+
+    async def place(**kwargs):
+        client_ids.append(kwargs["client_order_id"])
+        async with factory() as verify:
+            prior = await verify.scalar(select(Order).where(Order.client_order_id == client_ids[0]))
+            assert prior.status == "SUBMITTED"
+            claim = await verify.scalar(select(OrderEvent).where(OrderEvent.order_id == prior.id))
+            assert claim.payload == {"position_id": str(position_id), "label": "sl"}
+        raise asyncio.CancelledError
+
+    async def query(**kwargs):
+        assert kwargs.get("client_order_id") == client_ids[0] or kwargs.get("order_id") == "recovered-stop"
+        if not exchange_available:
+            raise ExchangeTimeout("not confirmed")
+        return OrderAck(
+            symbol="BTCUSDT", side="SELL", status=exchange_status, order_type="STOP_MARKET",
+            order_id="recovered-stop", client_order_id=client_ids[0], position_side="LONG",
+            stop_price=D("19000"), close_position=True, avg_price=D("19000"),
+        )
+
+    async def empty(**_):
+        return []
+
+    async def aclose():
+        pass
+
+    broker = SimpleNamespace(
+        open_orders=empty, positions=empty, user_trades=empty, new_order=place, query_order=query, aclose=aclose,
+    )
+
+    async def resolve(*_, **__):
+        return broker
+
+    monkeypatch.setattr(live_trading, "resolve_live_client", resolve)
+    with pytest.raises(asyncio.CancelledError):
+        await live_trading.ensure_protection(broker, factory, position_id)
+    await live_trading.ensure_protection(broker, factory, position_id)
+    await db_session.refresh(position)
+    assert position.protection_status == "UNKNOWN" and position.sl_order_id is None
+    assert len(client_ids) == 1
+    exchange_available = True
+    if exchange_status == "FILLED":
+        assert await live_trading.close_live_position(factory, settings, position_id)
+    else:
+        await live_trading.ensure_protection(broker, factory, position_id)
+        # REST listing can lag. Query the stored order before replacing it.
+        await live_trading.ensure_protection(broker, factory, position_id)
+    await db_session.refresh(position)
+    orders = list(await db_session.scalars(select(Order).where(Order.user_id == trader_user.id)))
+    assert len(client_ids) == len(orders) == 1
+    assert orders[0].status == ("ACKNOWLEDGED" if exchange_status == "NEW" else "FILLED")
+    assert position.sl_order_id == orders[0].exchange_order_id == "recovered-stop"
+    assert position.protection_status == ("ACTIVE" if exchange_status == "NEW" else "CLOSED")
 
 
 @pytest.mark.asyncio(loop_scope="session")
