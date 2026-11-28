@@ -287,7 +287,18 @@ class ClosePositionAction(AionModel):
 class ManageProtectiveOrdersAction(AionModel):
     name: Literal["manage_protective_orders"]
     position_id: uuid.UUID
-    operation: Literal["VERIFY", "REPAIR"] = "VERIFY"
+    operation: Literal["VERIFY", "REPAIR", "ADJUST"] = "VERIFY"
+    leg: Literal["SL", "TP"] | None = None
+    trigger_price: Price | None = Field(default=None, gt=0)
+
+    @model_validator(mode="after")
+    def _validate_adjustment(self) -> ManageProtectiveOrdersAction:
+        if self.operation == "ADJUST":
+            if self.leg is None or self.trigger_price is None:
+                raise ValueError("ADJUST requires a protection leg and trigger price")
+        elif self.leg is not None or self.trigger_price is not None:
+            raise ValueError("Only ADJUST accepts a protection leg and trigger price")
+        return self
 
 
 TradingOrderAction = Annotated[
@@ -340,6 +351,8 @@ class AgentProtectionResult(AionModel):
     protection_status: str | None = None
     stop_loss_order_id: str | None = None
     take_profit_order_id: str | None = None
+    stop_loss: Price | None = None
+    take_profit: Price | None = None
     orders: list[AgentOrderOut] = Field(default_factory=list)
     reason_codes: list[str] = Field(default_factory=list)
 

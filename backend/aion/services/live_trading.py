@@ -27,7 +27,7 @@ from typing import Any
 from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from aion.core.config import Settings, TradingMode
+from aion.core.config import Settings, TradingMode, get_settings
 from aion.core.crypto import SecretBox
 from aion.core.errors import AppError, ErrorCode
 from aion.core.redis import distributed_lock
@@ -203,6 +203,8 @@ class AgentProtectionRequest:
     run_id: uuid.UUID
     settings: Settings
     repair: bool
+    adjustment_leg: str | None = None
+    trigger_price: Decimal | None = None
 
 
 async def _agent_protection_risk(
@@ -251,12 +253,12 @@ async def _agent_protection_risk(
 
 async def _pending_protection(
     db: AsyncSession, position: LivePosition, label: str,
-) -> tuple[Order, str | None] | None:
+) -> tuple[Order, OrderEvent] | None:
     result = select(OrderEvent.id).where(
         OrderEvent.order_id == Order.id, OrderEvent.event_type == "PROTECTION_RESULT",
     ).correlate(Order).exists()
     claim = (await db.execute(
-        select(Order, OrderEvent.payload["transport"].as_string()).join(OrderEvent).where(
+        select(Order, OrderEvent).join(OrderEvent).where(
             Order.user_id == position.user_id, Order.mode == position.mode,
             Order.symbol == position.symbol, Order.position_side == position.position_side,
             Order.purpose == "PROTECTIVE", OrderEvent.event_type == "PROTECTION_REQUEST",
@@ -280,7 +282,7 @@ async def _query_protection(
 
 async def _confirm_protection(
     db: AsyncSession, position: LivePosition, order: Order, ack: OrderAck | None,
-    *, rejected: int | str | None = None,
+    *, rejected: int | str | None = None, request: dict[str, Any] | None = None,
 ) -> OrderState | None:
     await db.refresh(order, with_for_update=True)
     previous = OrderState(order.status)
@@ -289,6 +291,7 @@ async def _confirm_protection(
         target = OrderState.REJECTED
     elif (
         ack is not None and ack.order_id and ack.client_order_id == order.client_order_id
+        and (request is None or ack.order_id != request.get("replaces_order_id"))
         and ack.symbol == order.symbol and ack.side == order.side and ack.order_type == order.order_type
         and (order.exchange_order_id is None or order.exchange_order_id == ack.order_id)
         and ack.position_side in (order.position_side, "BOTH") and ack.stop_price == order.stop_price
@@ -311,6 +314,21 @@ async def _confirm_protection(
         return None
     if target in TERMINAL_STATES:
         order.terminal_at = order.terminal_at or utcnow()
+    old_id = request.get("replaces_order_id") if request else None
+    if old_id and order.exchange_order_id and target in {
+        OrderState.ACKNOWLEDGED, OrderState.PARTIALLY_FILLED, OrderState.FILLED,
+    }:
+        label = request["label"]
+        if label == "sl":
+            position.stop_loss = order.stop_price
+            position.sl_order_id = order.exchange_order_id
+        else:
+            position.take_profit = order.stop_price
+            position.tp_order_id = order.exchange_order_id
+        db.add(OrderEvent(
+            order_id=order.id, event_type="PROTECTION_HANDOFF", to_status=order.status,
+            payload={"position_id": str(position.id), "label": label, "old_order_id": old_id},
+        ))
     db.add(OrderEvent(
         order_id=order.id, event_type="PROTECTION_RESULT", from_status=previous.value,
         to_status=order.status, payload={"exchange_order_id": order.exchange_order_id, "error_code": order.error_code},
@@ -321,6 +339,7 @@ async def _confirm_protection(
 async def _submit_protection(
     client: BinanceFuturesClient, db: AsyncSession, position: LivePosition, *,
     order_type: str, trigger_price: Decimal, label: str, agent_request: AgentProtectionRequest | None = None,
+    replaces_order_id: str | None = None,
 ) -> tuple[Order, OrderState | None]:
     decision = None
     if agent_request is not None:
@@ -352,6 +371,8 @@ async def _submit_protection(
     payload = {"position_id": str(position.id), "label": label, "transport": "algo"}
     if agent_request is not None:
         payload["run_id"] = str(agent_request.run_id)
+    if replaces_order_id is not None:
+        payload["replaces_order_id"] = replaces_order_id
     db.add(OrderEvent(
         order_id=order.id, event_type="PROTECTION_REQUEST", to_status=order.status,
         payload=payload,
@@ -389,7 +410,7 @@ async def _submit_protection(
             return order, await _confirm_protection(db, position, order, None, rejected=exc.code)
     if ack is None:
         ack = await _query_protection(client, order.symbol, client_order_id=order.client_order_id, transport="algo")
-    return order, await _confirm_protection(db, position, order, ack)
+    return order, await _confirm_protection(db, position, order, ack, request=payload)
 
 
 STOP_TYPES = frozenset({"STOP", "STOP_MARKET"})
@@ -441,6 +462,157 @@ async def _verify_stored_protection(
     return ack, status
 
 
+async def pending_protection_handoffs(
+    db: AsyncSession, position: LivePosition,
+) -> list[tuple[Order, OrderEvent]]:
+    done = select(OrderEvent.id).where(
+        OrderEvent.order_id == Order.id, OrderEvent.event_type == "PROTECTION_HANDOFF_DONE",
+    ).correlate(Order).exists()
+    rows = await db.execute(select(Order, OrderEvent).join(OrderEvent).where(
+        Order.user_id == position.user_id, Order.mode == position.mode, Order.symbol == position.symbol,
+        OrderEvent.event_type == "PROTECTION_HANDOFF",
+        OrderEvent.payload["position_id"].as_string() == str(position.id), ~done,
+    ))
+    return [(order, event) for order, event in rows]
+
+
+async def _replacement_is_active(
+    client: BinanceFuturesClient, position: LivePosition, order: Order, label: str,
+) -> bool:
+    current_id = position.sl_order_id if label == "sl" else position.tp_order_id
+    if not current_id or current_id != order.exchange_order_id:
+        return False
+    ack = await _query_protection(client, position.symbol, order_id=current_id)
+    return bool(
+        ack is not None and ack.order_id == current_id and ack.client_order_id == order.client_order_id
+        and _matches_protection(
+            ack, symbol=position.symbol, position_side=position.position_side, quantity=D(position.quantity),
+            order_types=frozenset({order.order_type}), trigger_price=order.stop_price,
+        )
+    )
+
+
+async def _resume_protection_handoffs(
+    client: BinanceFuturesClient, db: AsyncSession, position: LivePosition, settings: Settings,
+) -> None:
+    for order, handoff in await pending_protection_handoffs(db, position):
+        old_id = handoff.payload["old_order_id"]
+        label = handoff.payload["label"]
+        if old_id == order.exchange_order_id:
+            continue
+        old, state = await _verify_stored_protection(client, db, position, old_id)
+        if state in {OrderState.CANCELED, OrderState.EXPIRED, OrderState.REJECTED}:
+            db.add(OrderEvent(order_id=order.id, event_type="PROTECTION_HANDOFF_DONE", payload={"old_order_id": old_id}))
+            continue
+        if old is None or not _matches_protection(
+            old, symbol=position.symbol, position_side=position.position_side, quantity=D(position.quantity),
+            order_types=STOP_TYPES if label == "sl" else TAKE_PROFIT_TYPES,
+        ):
+            continue
+        sent = await db.scalar(select(OrderEvent.id).where(
+            OrderEvent.order_id == order.id, OrderEvent.event_type == "PROTECTION_HANDOFF_CANCEL",
+            OrderEvent.payload["aborted"].as_boolean().is_(False),
+        ).limit(1))
+        if sent is not None or order.exchange_order_id is None:
+            continue
+        if await agent_mutation_block(db, settings, user_id=position.user_id, mode=position.mode, symbol=position.symbol):
+            continue
+        if not await _replacement_is_active(client, position, order, label):
+            continue
+        attempt = OrderEvent(
+            order_id=order.id, event_type="PROTECTION_HANDOFF_CANCEL",
+            payload={"old_order_id": old_id, "aborted": False},
+        )
+        db.add(attempt)
+        await db.commit()
+        await db.refresh(position, with_for_update=True)
+        blocked = await agent_mutation_block(
+            db, settings, user_id=position.user_id, mode=position.mode, symbol=position.symbol,
+        )
+        if position.status != "OPEN" or blocked or not await _replacement_is_active(client, position, order, label):
+            attempt.payload = {**attempt.payload, "aborted": True}
+            continue
+        try:
+            receipt = await client.cancel_order(symbol=position.symbol, order_id=old_id)
+        except (BinanceAPIError, ExchangeNetworkError):
+            continue
+        if receipt is not None and receipt.order_id == old_id and receipt.status == "CANCELED":
+            await db.execute(update(Order).where(
+                Order.user_id == position.user_id, Order.mode == position.mode, Order.symbol == position.symbol,
+                Order.exchange_order_id == old_id, Order.purpose == "PROTECTIVE", Order.status.not_in(TERMINAL_STATES),
+            ).values(status=OrderState.CANCELED.value, terminal_at=utcnow()))
+            db.add(OrderEvent(order_id=order.id, event_type="PROTECTION_HANDOFF_DONE", payload={"old_order_id": old_id}))
+
+
+async def _adjust_protection(
+    client: BinanceFuturesClient, db: AsyncSession, position: LivePosition, request: AgentProtectionRequest,
+) -> None:
+    label, desired = request.adjustment_leg, request.trigger_price
+    if label not in {"sl", "tp"} or desired is None:
+        raise AppError(ErrorCode.VALIDATION_ERROR, "A protection trigger is required.")
+    previous = (await db.execute(select(Order, OrderEvent).join(OrderEvent).where(
+        Order.user_id == position.user_id, Order.mode == position.mode, Order.symbol == position.symbol,
+        OrderEvent.event_type == "PROTECTION_REQUEST",
+        OrderEvent.payload["run_id"].as_string() == str(request.run_id),
+    ).limit(1))).first()
+    if previous is not None:
+        order, claim = previous
+        if (
+            claim.payload.get("position_id") != str(position.id) or claim.payload.get("label") != label
+            or not claim.payload.get("replaces_order_id") or order.stop_price != desired
+        ):
+            raise AppError(ErrorCode.CONFLICT, "Protection request already used.",
+                           details={"reason_codes": ["PROTECTION_REQUEST_CONFLICT"]})
+        await _ensure_protection_in_session(client, db, position, recover_only=True, agent_request=None)
+        return
+
+    if await _pending_protection(db, position, label) or await pending_protection_handoffs(db, position):
+        raise AppError(ErrorCode.CONFLICT, "Another protection change is pending.",
+                       details={"reason_codes": ["PROTECTION_CHANGE_PENDING"]})
+    if label == "sl":
+        old_price, old_id, types, order_type = position.stop_loss, position.sl_order_id, STOP_TYPES, "STOP_MARKET"
+    else:
+        old_price, old_id, types, order_type = (
+            position.take_profit, position.tp_order_id, TAKE_PROFIT_TYPES, "TAKE_PROFIT_MARKET",
+        )
+    if old_price is None or old_id is None:
+        raise AppError(ErrorCode.CONFLICT, "An active protection order is required.",
+                       details={"reason_codes": ["PROTECTION_CURRENT_UNCONFIRMED"]})
+    is_long = position.position_side == "LONG"
+    if label == "sl" and ((is_long and desired < old_price) or (not is_long and desired > old_price)):
+        raise AppError(ErrorCode.RISK_REJECTED, "Stop loss would increase risk.",
+                       details={"reason_codes": ["STOP_LOSS_WIDENS_RISK"]})
+    if desired == old_price:
+        return
+    old = await _query_protection(client, position.symbol, order_id=old_id)
+    if old is None or old.order_id != old_id or old.order_type != order_type or not _matches_protection(
+        old, symbol=position.symbol, position_side=position.position_side, quantity=D(position.quantity),
+        order_types=types, trigger_price=old_price,
+    ):
+        raise AppError(ErrorCode.CONFLICT, "Existing protection could not be verified.",
+                       details={"reason_codes": ["PROTECTION_CURRENT_UNCONFIRMED"]})
+    if old.raw.get("workingType", "CONTRACT_PRICE") != "CONTRACT_PRICE":
+        raise AppError(ErrorCode.CONFLICT, "Protection uses a different price source.",
+                       details={"reason_codes": ["PROTECTION_TRIGGER_SOURCE_MISMATCH"]})
+    rules = await _rules(client, position.symbol)
+    if rules.quantize_price(desired) != desired:
+        raise AppError(ErrorCode.VALIDATION_ERROR, "Trigger price violates tick size.",
+                       details={"reason_codes": ["INVALID_TRIGGER_TICK"]})
+    ticker = await client.ticker_price(position.symbol)
+    age = _now_ts() - ticker.time_ms / 1000 if ticker.time_ms is not None else None
+    if ticker.symbol != position.symbol or ticker.price <= D0 or age is None or not -5 <= age <= request.settings.market_stale_seconds:
+        raise AppError(ErrorCode.UPSTREAM_UNAVAILABLE, "Contract price unavailable.",
+                       details={"reason_codes": ["MARKET_SNAPSHOT_UNAVAILABLE"]})
+    expects_below = (label == "sl") == is_long
+    if desired == ticker.price or (desired < ticker.price) != expects_below:
+        raise AppError(ErrorCode.RISK_REJECTED, "Trigger lies on the wrong side of the contract price.",
+                       details={"reason_codes": ["INVALID_TRIGGER_DIRECTION"]})
+    await _submit_protection(
+        client, db, position, order_type=order_type, trigger_price=desired, label=label, agent_request=request,
+        replaces_order_id=old_id,
+    )
+
+
 async def ensure_protection(
     client: BinanceFuturesClient, session_factory: async_sessionmaker[AsyncSession],
     position_id: uuid.UUID, *, already_locked: bool = False, recover_only: bool = False,
@@ -461,10 +633,12 @@ async def ensure_protection(
                 )
                 if blocked:
                     raise AppError(ErrorCode.SAFETY_LOCK, "Agent protection blocked.", details={"reason_codes": [blocked]})
-                if agent_request.repair and position.exit_order_id is not None:
+                if (agent_request.repair or agent_request.adjustment_leg) and position.exit_order_id is not None:
                     raise AppError(
                         ErrorCode.CONFLICT, "A managed exit is pending.", details={"reason_codes": ["EXIT_IN_PROGRESS"]},
                     )
+                if agent_request.adjustment_leg is not None:
+                    await _adjust_protection(client, db, position, agent_request)
             await _ensure_protection_in_session(client, db, position, recover_only=recover_only, agent_request=agent_request)
             await db.commit()
             return True
@@ -501,13 +675,14 @@ async def _ensure_protection_in_session(
             continue
         expected += 1
         if pending_order is not None:
-            claim, transport = pending_order
+            claim, claim_event = pending_order
+            transport = claim_event.payload.get("transport")
             ack = next((o for o in open_orders or [] if o.client_order_id == claim.client_order_id), None)
             if ack is None:
                 ack = await _query_protection(
                     client, position.symbol, client_order_id=claim.client_order_id, transport=transport,
                 )
-            state = await _confirm_protection(db, position, claim, ack)
+            state = await _confirm_protection(db, position, claim, ack, request=claim_event.payload)
             if state is None:
                 pending.append(label)
                 continue
@@ -518,6 +693,8 @@ async def _ensure_protection_in_session(
                     else:
                         position.tp_order_id = claim.exchange_order_id
                 continue
+            if claim_event.payload.get("replaces_order_id"):
+                price = claim.stop_price
             candidates = [ack] if ack is not None else []
         else:
             if open_orders is None:
@@ -530,7 +707,7 @@ async def _ensure_protection_in_session(
                 or order.client_order_id == prefix
                 or (order.client_order_id or "").startswith(f"{prefix}-")
             ]
-            if not candidates and stored_id is not None:
+            if stored_id is not None and not any(stored_id in (o.order_id, o.client_order_id) for o in candidates):
                 stored_ack, state = await _verify_stored_protection(client, db, position, stored_id)
                 if state is None or state in {OrderState.UNKNOWN, OrderState.FILLED}:
                     pending.append(label)
@@ -584,6 +761,8 @@ async def _ensure_protection_in_session(
 
     if recover_only or expected == 0:
         return
+    if agent_request is None or agent_request.adjustment_leg is not None:
+        await _resume_protection_handoffs(client, db, position, agent_request.settings if agent_request else get_settings())
     if confirmed == expected:
         position.protection_status = "ACTIVE"
         position.last_error = None
@@ -825,12 +1004,13 @@ async def execute_live_entry(
 
 
 async def _resolve_exit_reason(
-    client: BinanceFuturesClient, position: LivePosition,
+    client: BinanceFuturesClient, position: LivePosition, *, superseded: list[tuple[str, str]],
 ) -> tuple[str, OrderAck | None]:
     """Find which protective order has confirmed execution evidence."""
     for order_id, reason in (
         (position.sl_order_id, "SL"),
         (position.tp_order_id, "TP"),
+        *superseded,
     ):
         if not order_id:
             continue
@@ -996,7 +1176,11 @@ def _matches_exit_order(order: Order, ack: OrderAck) -> bool:
 async def _cancel_exit_protection(
     client: BinanceFuturesClient, db: AsyncSession, position: LivePosition, exit_exchange_id: str | None,
 ) -> None:
-    for protective_id in (position.sl_order_id, position.tp_order_id):
+    handoffs = await pending_protection_handoffs(db, position)
+    ids = dict.fromkeys((
+        position.sl_order_id, position.tp_order_id, *(event.payload["old_order_id"] for _, event in handoffs),
+    ))
+    for protective_id in ids:
         if protective_id and protective_id != exit_exchange_id:
             with contextlib.suppress(BinanceAPIError, ExchangeNetworkError, ExchangeTimeout):
                 ack = await client.cancel_order(symbol=position.symbol, order_id=protective_id)
@@ -1009,7 +1193,8 @@ async def _cancel_exit_protection(
     for label in ("sl", "tp"):
         pending = await _pending_protection(db, position, label)
         if pending is not None:
-            order, transport = pending
+            order, claim = pending
+            transport = claim.payload.get("transport")
             cancel = client.cancel_algo_order if transport == "algo" else client.cancel_order
             with contextlib.suppress(BinanceAPIError, ExchangeNetworkError, ExchangeTimeout):
                 ack = await cancel(symbol=position.symbol, client_order_id=order.client_order_id)
@@ -1277,7 +1462,11 @@ async def _close_live_position(
                     position = await db.get(LivePosition, position.id)
                     if position is None or position.status != "OPEN":
                         return False
-                reason, triggered = await _resolve_exit_reason(client, position)
+                    superseded = [
+                        (event.payload["old_order_id"], event.payload["label"].upper())
+                        for _, event in await pending_protection_handoffs(db, position)
+                    ]
+                reason, triggered = await _resolve_exit_reason(client, position, superseded=superseded)
                 if triggered is None or triggered.order_id is None:
                     return False
                 exit_price = D(triggered.avg_price)

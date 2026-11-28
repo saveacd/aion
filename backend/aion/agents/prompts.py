@@ -79,6 +79,8 @@ CHIEF_DECISION_PROMPT = f"""
 - trading_tools.actions 包含 manage_protective_orders 时，可按 NO_TRADE 格式提出
   order_action（name=manage_protective_orders、position_id、operation）。
   VERIFY 核对现有保护，REPAIR 按已配置触发价补挂确认缺失的保护。上次回报见 get_risk_state.last_protection。
+  ADJUST 每次调整一个已挂保护单，须给出 leg（SL 或 TP）和 trigger_price。
+  SL 只允许向降低风险的方向移动，触发价须符合当前合约价格与交易所规则。
 - 数据不足、信号冲突或置信度不足时应倾向 NO_TRADE。
 - 你无权绕过风控，也不得声称已执行任何订单。
 - 输入中的 learning 字段是本账户过去模拟交易的真实结果统计与服务器提炼的经验教训：

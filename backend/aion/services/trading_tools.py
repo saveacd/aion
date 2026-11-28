@@ -56,6 +56,7 @@ from aion.services.live_trading import (
     close_live_position,
     ensure_protection,
     execute_live_entry,
+    pending_protection_handoffs,
     resolve_live_client,
 )
 from aion.services.market_stream import latest_price, recent_market_events
@@ -741,11 +742,16 @@ async def manage_agent_protection(
     try:
         performed = await ensure_protection(
             client, session_factory, action.position_id,
-            agent_request=AgentProtectionRequest(run_id, settings, action.operation == "REPAIR"),
+            agent_request=AgentProtectionRequest(
+                run_id, settings, action.operation == "REPAIR",
+                adjustment_leg=action.leg.lower() if action.leg is not None else None,
+                trigger_price=action.trigger_price,
+            ),
         )
     except AppError as exc:
+        reasons = exc.details.get("reason_codes", [exc.code.value])
         return AgentProtectionResult(
-            **ids, outcome="REJECTED", reason_codes=exc.details.get("reason_codes", [exc.code.value]),
+            **ids, outcome="PENDING" if "PROTECTION_CHANGE_PENDING" in reasons else "REJECTED", reason_codes=reasons,
         )
     except (ExchangeError, RedisError):
         return AgentProtectionResult(**ids, outcome="PENDING", reason_codes=["PROTECTION_CHECK_UNAVAILABLE"])
@@ -758,6 +764,7 @@ async def manage_agent_protection(
         current = await db.get(LivePosition, action.position_id)
         if current is None or current.status != "OPEN":
             return AgentProtectionResult(**ids, outcome="REJECTED", reason_codes=["POSITION_CLOSED"])
+        handoff_pending = bool(await pending_protection_handoffs(db, current))
         actions = select(OrderEvent.order_id).where(
             OrderEvent.event_type == "PROTECTION_REQUEST",
             OrderEvent.payload["position_id"].as_string() == str(action.position_id),
@@ -774,12 +781,19 @@ async def manage_agent_protection(
             OrderEvent.payload["run_id"].as_string() == str(run_id),
         )))
     state = current.protection_status
-    if state == "ACTIVE":
-        outcome, reasons = "ACTIVE", []
+    desired = current.stop_loss if action.leg == "SL" else current.take_profit
+    if action.operation == "ADJUST" and action_errors:
+        outcome, reasons = "REJECTED", sorted(set(action_errors))
+    elif handoff_pending:
+        outcome, reasons = "PENDING", ["PREVIOUS_PROTECTION_CANCEL_UNCONFIRMED"]
     elif state == "UNKNOWN" or any(
         order.status in {OrderState.SUBMITTED, OrderState.UNKNOWN, OrderState.CANCEL_PENDING} for order in orders
     ):
         outcome, reasons = "PENDING", ["PROTECTION_UNCONFIRMED"]
+    elif action.operation == "ADJUST" and action.trigger_price != desired:
+        outcome, reasons = "INCOMPLETE", ["TRIGGER_NOT_APPLIED"]
+    elif state == "ACTIVE":
+        outcome, reasons = "ACTIVE", []
     elif action_errors:
         outcome, reasons = "REJECTED", sorted(set(action_errors))
     else:
@@ -787,5 +801,6 @@ async def manage_agent_protection(
     return AgentProtectionResult(
         **ids, outcome=outcome, protection_status=state, stop_loss_order_id=current.sl_order_id,
         take_profit_order_id=current.tp_order_id,
+        stop_loss=current.stop_loss, take_profit=current.take_profit,
         orders=[AgentOrderOut.model_validate(order) for order in orders], reason_codes=reasons,
     )

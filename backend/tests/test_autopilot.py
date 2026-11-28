@@ -1001,3 +1001,153 @@ async def test_reviewed_agent_protection_verifies_or_repairs(settings, trader_us
         factory, settings, user_id=uuid.uuid4(), run_id=uuid.UUID(report["request_id"]), action=action,
     )
     assert refused.reason_codes == ["POSITION_NOT_FOUND"]
+
+
+@pytest.mark.parametrize("scenario", [
+    "adjust_stop", "adjust_profit", "widen_stop", "wrong_trigger_side",
+    "post_timeout", "cancel_timeout", "unverified_new", "rejected",
+])
+async def test_agent_adjustment_verifies_new_protection_before_cancel(settings, trader_user, monkeypatch, scenario):
+    from types import SimpleNamespace
+
+    from test_execution_engine import RULES
+
+    from aion.exchange.errors import BinanceAPIError, ExchangeTimeout
+    from aion.exchange.orders import OrderAck
+    from aion.models.agent import AgentRun
+    from aion.models.autopilot import LivePosition
+    from aion.schemas.trading import ManageProtectiveOrdersAction
+    from aion.services import live_trading, trading_tools
+
+    factory = get_sessionmaker()
+    take_profit = scenario == "adjust_profit"
+    order_type = "TAKE_PROFIT_MARKET" if take_profit else "STOP_MARKET"
+    old_trigger = D("21000") if take_profit else D("19000")
+    target = {"adjust_profit": D("21500"), "widen_stop": D("18800"), "wrong_trigger_side": D("20100")}.get(
+        scenario, D("19200"),
+    )
+    position = LivePosition(
+        user_id=trader_user.id, mode="TESTNET", symbol="BTCUSDT", position_side="LONG",
+        quantity=D("0.01"), entry_price=D("20000"), protection_status="ACTIVE",
+        stop_loss=None if take_profit else old_trigger, sl_order_id=None if take_profit else "algo:11",
+        take_profit=old_trigger if take_profit else None, tp_order_id="algo:11" if take_profit else None,
+    )
+    run = AgentRun(user_id=trader_user.id, symbol="BTCUSDT", interval="15m", trigger="autopilot", mode="TESTNET")
+    old_order = Order(
+        user_id=trader_user.id, mode="TESTNET", symbol="BTCUSDT", side="SELL", position_side="LONG",
+        purpose="PROTECTIVE", order_type=order_type, reduce_only=True, quantity=D(0), stop_price=old_trigger,
+        client_order_id="old-protection", exchange_order_id="algo:11", status="ACKNOWLEDGED",
+    )
+    async with factory() as db:
+        db.add_all([position, run, old_order, AutopilotConfig(
+            user_id=trader_user.id, enabled=True, auto_execute=True, execution_mode="TESTNET",
+            symbols=["BTCUSDT"], live_authorized_at=utcnow(),
+        )])
+        await db.commit()
+    action = ManageProtectiveOrdersAction(
+        name="manage_protective_orders", position_id=position.id, operation="ADJUST",
+        leg="TP" if take_profit else "SL", trigger_price=target,
+    )
+    calls: list[str] = []
+    client_order_id = None
+    new_visible = scenario != "post_timeout"
+    old_status = "NEW"
+
+    def ack(*, old: bool) -> OrderAck:
+        return OrderAck(
+            symbol="BTCUSDT", position_side="LONG", side="SELL", order_type=order_type, close_position=True,
+            order_id="algo:11" if old else "algo:22", client_order_id="old-protection" if old else client_order_id,
+            stop_price=old_trigger if old else target,
+            status=old_status if old else "TRIGGERED" if scenario == "unverified_new" else "NEW",
+        )
+
+    async def query(**kwargs):
+        if kwargs.get("order_id") == "algo:11":
+            return ack(old=True)
+        assert kwargs.get("order_id") == "algo:22" or kwargs.get("client_order_id") == client_order_id
+        if not new_visible:
+            raise ExchangeTimeout("replacement not visible")
+        calls.append("verify_new")
+        return ack(old=False)
+
+    async def submit(**kwargs):
+        nonlocal client_order_id
+        assert kwargs["stop_price"] == target and kwargs["order_type"] == order_type
+        calls.append("submit")
+        client_order_id = kwargs["client_order_id"]
+        if scenario == "rejected":
+            raise BinanceAPIError(-4130, "old order exists")
+        if scenario == "post_timeout":
+            raise ExchangeTimeout("submit reply lost")
+        return OrderAck(
+            symbol="BTCUSDT", position_side="LONG", side="SELL", order_type=order_type, close_position=True,
+            order_id="algo:22", client_order_id=client_order_id, stop_price=target, status="NEW",
+        )
+
+    async def cancel(**kwargs):
+        nonlocal old_status
+        assert kwargs["order_id"] == "algo:11" and calls[-1] == "verify_new"
+        calls.append("cancel")
+        if scenario == "cancel_timeout":
+            raise ExchangeTimeout("cancel reply lost")
+        old_status = "CANCELED"
+        return ack(old=True)
+
+    async def positions(**_):
+        return [SimpleNamespace(symbol="BTCUSDT", position_side="LONG", quantity=D("0.01"), abs_quantity=D("0.01"))]
+
+    async def open_algo_orders(**_):
+        orders = [ack(old=True)] if old_status == "NEW" else []
+        if new_visible and client_order_id and scenario != "rejected":
+            orders.append(ack(old=False))
+        return orders
+
+    async def empty(**_):
+        return []
+
+    async def ticker(symbol):
+        return SimpleNamespace(symbol=symbol, price=D("20000"), time_ms=int(utcnow().timestamp() * 1000))
+
+    async def rules(*_):
+        return RULES
+
+    async def close():
+        pass
+
+    broker = SimpleNamespace(
+        positions=positions, open_orders=empty, open_algo_orders=open_algo_orders, ticker_price=ticker,
+        new_order=submit, query_order=query, query_algo_order=query, cancel_order=cancel, aclose=close,
+    )
+
+    async def resolve(*_, **__):
+        return broker
+
+    monkeypatch.setattr(trading_tools, "resolve_live_client", resolve)
+    monkeypatch.setattr(live_trading, "_rules", rules)
+    result = await trading_tools.manage_agent_protection(factory, settings, user_id=trader_user.id, run_id=run.id, action=action)
+    chosen_trigger = result.take_profit if take_profit else result.stop_loss
+    if scenario in {"widen_stop", "wrong_trigger_side", "rejected"}:
+        assert result.outcome == "REJECTED" and "cancel" not in calls
+        if scenario == "rejected":
+            assert chosen_trigger == old_trigger and result.reason_codes == ["-4130"]
+        else:
+            assert calls == [] and result.reason_codes == [
+                "STOP_LOSS_WIDENS_RISK" if scenario == "widen_stop" else "INVALID_TRIGGER_DIRECTION"
+            ]
+        return
+    if scenario in {"post_timeout", "cancel_timeout", "unverified_new"}:
+        assert result.outcome == "PENDING"
+        if scenario == "post_timeout":
+            assert chosen_trigger == old_trigger and calls == ["submit"]
+            new_visible = True
+        elif scenario == "cancel_timeout":
+            old_status = "CANCELED"
+        else:
+            assert "cancel" not in calls
+            return
+        assert await live_trading.ensure_protection(broker, factory, position.id)
+    replay = await trading_tools.manage_agent_protection(factory, settings, user_id=trader_user.id, run_id=run.id, action=action)
+    assert replay.outcome == "ACTIVE" and calls.count("submit") == calls.count("cancel") == 1
+    assert (replay.take_profit if take_profit else replay.stop_loss) == target
+    async with factory() as db:
+        assert (await db.get(Order, old_order.id)).status == "CANCELED"

@@ -120,7 +120,7 @@ class TradeIntent(OwnedMixin, UUIDPrimaryKey, CreatedAt, Base):
     side: Mapped[str] = mapped_column(String(8), nullable=False)  # BUY | SELL
     position_side: Mapped[str] = mapped_column(String(8), nullable=False)  # LONG | SHORT
     intent_type: Mapped[str] = mapped_column(String(16), nullable=False, default="ENTRY")
-    order_type: Mapped[str] = mapped_column(String(16), nullable=False, default="MARKET")
+    order_type: Mapped[str] = mapped_column(String(32), nullable=False, default="MARKET")
     quantity: Mapped[Decimal | None] = mapped_column(Numeric(38, 12))
     notional_usd: Mapped[Decimal | None] = mapped_column(Numeric(38, 12))
     requested_leverage: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
@@ -214,7 +214,7 @@ class Order(OwnedMixin, UUIDPrimaryKey, Timestamped, Base):
     symbol: Mapped[str] = mapped_column(String(32), nullable=False)
     side: Mapped[str] = mapped_column(String(8), nullable=False)
     position_side: Mapped[str] = mapped_column(String(8), nullable=False, default="LONG")
-    order_type: Mapped[str] = mapped_column(String(16), nullable=False)
+    order_type: Mapped[str] = mapped_column(String(32), nullable=False)
     purpose: Mapped[str] = mapped_column(String(16), nullable=False, default="ENTRY")
     reduce_only: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
 
