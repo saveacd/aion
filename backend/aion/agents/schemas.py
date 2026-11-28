@@ -14,6 +14,8 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from aion.schemas.trading import TradingReadQuery
+
 Side = Literal["BUY", "SELL"]
 PositionSide = Literal["LONG", "SHORT"]
 OrderType = Literal["MARKET", "LIMIT", "STOP_MARKET", "TAKE_PROFIT_MARKET"]
@@ -170,9 +172,15 @@ class ChiefDecisionOutput(AgentOutput):
     reason: str | None = None
     trade_intent: TradeIntentCandidate | None = None
     watch_plan: EntryPlanCandidate | None = None
+    trading_queries: list[TradingReadQuery] = Field(default_factory=list, max_length=3)
 
     @model_validator(mode="after")
     def _decision_is_consistent(self) -> ChiefDecisionOutput:
+        if self.trading_queries and (
+            self.decision is Decision.TRADE or self.trade_intent is not None
+            or self.watch_plan is not None or self.position_action is not None
+        ):
+            raise ValueError("trading queries cannot accompany a decision proposal")
         if self.decision is Decision.NO_TRADE and not (self.reason and self.reason.strip()):
             raise ValueError("NO_TRADE requires a reason")
         if self.decision is Decision.TRADE and self.trade_intent is None:

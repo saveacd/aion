@@ -14,6 +14,7 @@ import uuid
 from collections.abc import Sequence
 from datetime import UTC, datetime
 from decimal import Decimal
+from functools import partial
 from typing import Any
 
 from sqlalchemy import select
@@ -29,7 +30,7 @@ from aion.agents.specialists import (
     StrategyResearchAgent,
     TechnicalAnalysisAgent,
 )
-from aion.core.config import Settings, get_settings
+from aion.core.config import Settings, TradingMode, get_settings
 from aion.core.crypto import SecretBox
 from aion.core.redis import get_redis
 from aion.gateway.anthropic import AnthropicProvider
@@ -48,6 +49,9 @@ from aion.models import (
 )
 from aion.quant import atr, ema, macd, rsi
 from aion.risk.service import build_context
+from aion.schemas.trading import TradingReadQuery
+from aion.services.live_trading import LIVE_MODES
+from aion.services.trading_tools import read_agent_trading_tools
 
 D = Decimal
 
@@ -711,9 +715,21 @@ async def run_analysis(
         "order_book": market_research["inputs"].get("order_book"),
     }
     ctx = AgentContext(symbol=symbol, interval=interval, run_id=run_id, inputs=inputs)
+
+    async def read_tools(scope_user_id: uuid.UUID, queries: Sequence[TradingReadQuery]) -> list[dict[str, Any]]:
+        async with session_factory() as db:
+            return await read_agent_trading_tools(
+                db, settings, user_id=scope_user_id, mode=TradingMode(mode), symbol=symbol, queries=queries,
+            )
+
+    read_trading_tools = partial(read_tools, user_id) if user_id is not None and mode in LIVE_MODES else None
     try:
         return await asyncio.wait_for(
-            orchestrator.analyze(ctx, shared_research=market_research["conclusions"]), timeout=max(timeout_seconds, 30)
+            orchestrator.analyze(
+                ctx, shared_research=market_research["conclusions"],
+                read_trading_tools=read_trading_tools,
+            ),
+            timeout=max(timeout_seconds, 30),
         )
     except TimeoutError:
         await DbRunRecorder(session_factory).finish_run(

@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import datetime as dt
 import uuid
+from collections.abc import Sequence
 from decimal import Decimal
+from typing import Any
 
 from redis.exceptions import RedisError
 from sqlalchemy import func, select
@@ -34,6 +36,7 @@ from aion.schemas.trading import (
     PortfolioOut,
     PositionOut,
     RiskStateOut,
+    TradingReadQuery,
 )
 from aion.services.live_trading import (
     LIVE_MODES,
@@ -147,11 +150,20 @@ async def get_order_status(
     user_id: uuid.UUID,
     order_id: uuid.UUID,
     administrative_read: bool = False,
+    mode: str | None = None,
+    symbol: str | None = None,
+    include_evidence: bool = True,
 ) -> OrderDetail:
     """Read the persisted status and its evidence without signing an exchange request."""
     order = await db.get(Order, order_id)
-    if order is None or (not administrative_read and order.user_id != user_id):
+    if (
+        order is None or (not administrative_read and order.user_id != user_id)
+        or (mode is not None and order.mode != mode) or (symbol is not None and order.symbol != symbol)
+    ):
         raise AppError(ErrorCode.NOT_FOUND, "Order not found.")
+    detail = OrderDetail.model_validate(order)
+    if not include_evidence:
+        return detail
     events = await db.scalars(
         select(OrderEvent).where(OrderEvent.order_id == order.id)
         .order_by(OrderEvent.created_at, OrderEvent.id)
@@ -159,7 +171,6 @@ async def get_order_status(
     fills = await db.scalars(
         select(Fill).where(Fill.order_id == order.id).order_by(Fill.traded_at, Fill.id)
     )
-    detail = OrderDetail.model_validate(order)
     detail.events = [OrderEventOut.model_validate(event) for event in events]
     detail.fills = [FillOut.model_validate(fill) for fill in fills]
     return detail
@@ -364,6 +375,74 @@ async def get_risk_state(
         exchange_connected=snapshot["exchange_connected"],
         reason_codes=reason_codes,
     )
+
+
+def _agent_order(order: OrderOut) -> dict[str, Any]:
+    data = order.model_dump(mode="json", exclude={"events", "fills", "error_message"})
+    data["remaining_quantity"] = format(max(Decimal(0), order.quantity - order.filled_quantity), "f")
+    return data
+
+
+async def read_agent_trading_tools(
+    db: AsyncSession, settings: Settings, *, user_id: uuid.UUID, mode: TradingMode, symbol: str,
+    queries: Sequence[TradingReadQuery],
+) -> list[dict[str, Any]]:
+    """Run a bounded read batch using the analysis run's scope."""
+    if mode not in LIVE_MODES:
+        raise ValueError("Live trading tool reads require TESTNET or MAINNET")
+    portfolio = None
+    if any(query.name in {"get_account_state", "get_positions"} for query in queries):
+        portfolio = await get_account_state(db, user_id=user_id, mode=mode.value)
+    results = []
+    for query in queries:
+        data: Any = None
+        reason_code = None
+        if query.name in {"get_account_state", "get_positions"}:
+            if portfolio is None:
+                reason_code = "ACCOUNT_SNAPSHOT_UNAVAILABLE"
+            elif query.name == "get_account_state":
+                data = portfolio.account.model_dump(mode="json")
+            else:
+                data = {
+                    "captured_at": portfolio.account.captured_at,
+                    "stale": portfolio.account.stale,
+                    "positions": [
+                        position.model_dump(mode="json") for position in portfolio.positions
+                        if position.symbol == symbol
+                    ],
+                }
+        elif query.name == "get_market_snapshot":
+            snapshot = await get_market_snapshot(db, settings, symbol)
+            if snapshot is None:
+                reason_code = "MARKET_SNAPSHOT_UNAVAILABLE"
+            else:
+                data = snapshot.model_dump(mode="json")
+        elif query.name == "get_open_orders":
+            orders, total = await get_open_orders(db, user_id=user_id, mode=mode.value, symbol=symbol, limit=5)
+            data = {"items": [_agent_order(order) for order in orders], "total": total}
+        elif query.name == "get_order_status":
+            try:
+                order = await get_order_status(
+                    db, user_id=user_id, order_id=query.order_id, mode=mode.value, symbol=symbol,
+                    include_evidence=False,
+                )
+            except AppError as exc:
+                if exc.code is not ErrorCode.NOT_FOUND:
+                    raise
+                reason_code = exc.code.value
+            else:
+                data = _agent_order(order)
+        elif query.name == "get_fills":
+            fills, total = await get_fills(
+                db, user_id=user_id, mode=mode, symbol=symbol, order_id=query.order_id, limit=5,
+            )
+            data = {"items": [fill.model_dump(mode="json") for fill in fills], "total": total}
+        elif query.name == "get_risk_state":
+            state = await get_risk_state(db, settings, user_id=user_id, mode=mode)
+            data = state.model_dump(mode="json")
+        results.append({"name": query.name, "data": data, "reason_code": reason_code})
+    return results
+
 
 async def close_position(
     db: AsyncSession, settings: Settings, *, user_id: uuid.UUID, position_id: uuid.UUID,

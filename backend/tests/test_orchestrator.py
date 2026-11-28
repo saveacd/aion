@@ -277,6 +277,125 @@ def test_chief_no_trade_is_respected() -> None:
     assert result.reasons == ["signal conflict"]
 
 
+@pytest.mark.asyncio(loop_scope="session")
+@pytest.mark.parametrize("request_group", ["orders", "snapshots", "risk"])
+async def test_live_chief_reads_scoped_trading_tools(
+    request_group, settings, trader_user, admin_user, db_session, monkeypatch,
+) -> None:
+    from aion.core.db import get_sessionmaker
+    from aion.models.account import AccountSnapshot, PositionSnapshot, TradingControlState
+    from aion.models.base import utcnow
+    from aion.models.market import MarketSnapshot
+    from aion.models.trading import Fill, Order
+    from aion.services import agent_service
+
+    now = utcnow()
+    db_session.add_all([
+        AccountSnapshot(user_id=trader_user.id, mode="TESTNET", captured_at=now, total_wallet_balance=100),
+        AccountSnapshot(user_id=admin_user.id, mode="TESTNET", captured_at=now, total_wallet_balance=500),
+        PositionSnapshot(
+            user_id=trader_user.id, mode="TESTNET", captured_at=now,
+            symbol="BTCUSDT", position_side="LONG", quantity=1, entry_price=100,
+        ),
+        MarketSnapshot(symbol="BTCUSDT", source_ts=now, last_price=101),
+        TradingControlState(id=1, stop_new_trades=True),
+    ])
+    orders = []
+    for key, user, mode, symbol in [
+        ("owned", trader_user, "TESTNET", "BTCUSDT"),
+        ("another-user", admin_user, "TESTNET", "BTCUSDT"),
+        ("another-mode", trader_user, "MAINNET", "BTCUSDT"),
+        ("another-symbol", trader_user, "TESTNET", "ETHUSDT"),
+    ]:
+        order = Order(
+            user_id=user.id, mode=mode, symbol=symbol, client_order_id=key, side="BUY",
+            order_type="LIMIT", quantity=D("0.010"), filled_quantity=D("0.004"),
+            status="PARTIALLY_FILLED", error_message="private exchange response",
+        )
+        orders.append(order)
+        db_session.add(order)
+    await db_session.flush()
+    for order in orders:
+        db_session.add(Fill(
+            order_id=order.id, exchange_trade_id=f"fill-{order.client_order_id}", symbol=order.symbol,
+            side=order.side, price=100, quantity=D("0.004"), quote_quantity=D("0.4"), traded_at=now,
+        ))
+    await db_session.commit()
+
+    names = {
+        "orders": ["get_open_orders", "get_order_status", "get_fills"],
+        "snapshots": ["get_account_state", "get_positions", "get_market_snapshot"],
+        "risk": ["get_risk_state", "get_order_status", "get_fills"],
+    }[request_group]
+    queries = [{"name": name} for name in names]
+    if request_group == "orders":
+        queries[1]["order_id"] = str(orders[0].id)
+    if request_group == "risk":
+        queries[1]["order_id"] = str(orders[1].id)
+        queries[2]["order_id"] = str(orders[2].id)
+    orchestrator, gateway = build({
+        **all_payloads(),
+        "chief_decision": {**CHIEF_NO_TRADE, "trading_queries": queries},
+        "adversarial_review": ADVERSARIAL_VETO,
+    })
+    original_call = gateway.call
+
+    async def call(role, messages, *args, **kwargs):
+        tools = json.loads(messages[1].content)["provided_inputs"]["trading_tools"]
+        if tools["queries_available"]:
+            assert role == "chief_decision" and "results" not in tools
+        else:
+            assert [result["name"] for result in tools["results"]] == names
+            results = tools["results"]
+            if request_group == "orders":
+                assert results[0]["data"]["total"] == results[2]["data"]["total"] == 1
+                order = results[1]["data"]
+                assert order["status"] == "PARTIALLY_FILLED"
+                assert D(order["remaining_quantity"]) == D("0.006")
+                assert "private exchange response" not in messages[1].content
+            elif request_group == "snapshots":
+                assert D(results[0]["data"]["total_wallet_balance"]) == 100
+                assert len(results[1]["data"]["positions"]) == 1 and not results[1]["data"]["stale"]
+                assert D(results[2]["data"]["last_price"]) == 101
+            else:
+                assert "STOP_NEW_TRADES" in results[0]["data"]["reason_codes"]
+                assert results[1]["reason_code"] == "NOT_FOUND"
+                assert results[2]["data"]["items"] == []
+            gateway.payloads["chief_decision"] = CHIEF_TRADE
+        return await original_call(role, messages, *args, **kwargs)
+
+    async def inputs(*args, **kwargs):
+        return context().inputs
+
+    monkeypatch.setattr(gateway, "call", call)
+    monkeypatch.setattr(agent_service, "build_inputs", inputs)
+    monkeypatch.setattr(agent_service, "build_orchestrator", lambda *_: orchestrator)
+    result = await agent_service.run_analysis(
+        settings=settings, session_factory=get_sessionmaker(), user_id=trader_user.id,
+        symbol="BTCUSDT", interval="15m", run_id=uuid.uuid4(), timeout_seconds=2, mode="TESTNET",
+        market_research={"version": "test", "as_of": now, "inputs": {"interval": "15m"}, "conclusions": {}},
+    )
+    assert result is not None and result.reasons == ["adversarial_veto"]
+    assert gateway.calls == ["chief_decision", "chief_decision", "adversarial_review"]
+
+
+def test_chief_cannot_repeat_a_trading_query_round() -> None:
+    requests = [{"name": "get_risk_state"}]
+    orchestrator, gateway = build({
+        **all_payloads(), "chief_decision": {**CHIEF_NO_TRADE, "trading_queries": requests},
+    })
+    calls = []
+
+    async def read_tools(queries):
+        calls.append(queries)
+        return []
+
+    result = asyncio.run(orchestrator.analyze(context(), shared_research={}, read_trading_tools=read_tools))
+    assert result.degraded and not result.is_trade
+    assert result.reasons == ["trading_query_round_exhausted"]
+    assert gateway.calls == ["chief_decision", "chief_decision"] and len(calls) == 1
+
+
 def test_low_confidence_downgrades_to_no_trade() -> None:
     payloads = all_payloads()
     chief = json.loads(json.dumps(CHIEF_TRADE))

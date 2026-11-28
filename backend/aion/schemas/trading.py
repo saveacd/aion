@@ -3,7 +3,7 @@ from __future__ import annotations
 import datetime as dt
 import uuid
 from decimal import Decimal
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
 from pydantic import Field, field_validator, model_validator
 
@@ -13,6 +13,23 @@ Side = Literal["BUY", "SELL"]
 PositionSide = Literal["LONG", "SHORT"]
 OrderType = Literal["MARKET", "LIMIT", "STOP_MARKET", "TAKE_PROFIT_MARKET", "STOP", "TAKE_PROFIT"]
 TimeInForce = Literal["GTC", "IOC", "FOK", "GTX"]
+
+
+class TradingSnapshotQuery(AionModel):
+    name: Literal["get_account_state", "get_market_snapshot", "get_open_orders", "get_positions", "get_risk_state"]
+
+
+class OrderStatusQuery(AionModel):
+    name: Literal["get_order_status"]
+    order_id: uuid.UUID
+
+
+class FillsQuery(AionModel):
+    name: Literal["get_fills"]
+    order_id: uuid.UUID | None = None
+
+
+TradingReadQuery = Annotated[TradingSnapshotQuery | OrderStatusQuery | FillsQuery, Field(discriminator="name")]
 
 
 class TradeIntentIn(AionModel):

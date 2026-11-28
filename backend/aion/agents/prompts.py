@@ -60,6 +60,10 @@ CHIEF_DECISION_PROMPT = f"""
 - 空仓时 position_action 必须为 null。全局研究带时间戳，使用最新报价和账户约束判断入场；共享 K 线截至快照生成时。
 - 选择 NO_TRADE 时必须给出明确 reason。
 - 选择 TRADE 时必须给出结构化 trade_intent 候选（仅提案，不代表授权或成交）。
+- 输入 trading_tools.queries_available 为 true 时，如确需核对账户或委托，可先输出
+  decision=NO_TRADE、reason 及最多三项 trading_queries，省略 trade_intent、watch_plan 和 position_action。
+  服务端查询当前账户、交易模式和交易对。get_order_status 的 order_id 应取已知的本地 UUID。
+  一轮查询后用 trading_tools.results 作出最终决策，trading_queries 必须为空。结果缺失或过期时须明确说明。
 - 数据不足、信号冲突或置信度不足时应倾向 NO_TRADE。
 - 你无权绕过风控，也不得声称已执行任何订单。
 - 输入中的 learning 字段是本账户过去模拟交易的真实结果统计与服务器提炼的经验教训：

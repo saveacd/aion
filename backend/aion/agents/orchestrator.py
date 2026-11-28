@@ -11,8 +11,8 @@ import asyncio
 import logging
 import time
 import uuid
-from collections.abc import Iterable, Mapping, Sequence
-from dataclasses import dataclass, field
+from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
+from dataclasses import dataclass, field, replace
 from decimal import Decimal
 from typing import Any, cast
 
@@ -30,6 +30,7 @@ from aion.gateway.base import InvalidModelOutput, ProviderError
 from aion.gateway.budget import BudgetExceeded
 from aion.gateway.circuit import CircuitOpen
 from aion.gateway.gateway import ModelGateway
+from aion.schemas.trading import TradingReadQuery
 
 logger = logging.getLogger(__name__)
 
@@ -99,7 +100,8 @@ class Orchestrator:
         return None if reasons else _dump(outputs)
 
     async def analyze(
-        self, ctx: AgentContext, *, shared_research: dict[str, Any] | None = None
+        self, ctx: AgentContext, *, shared_research: dict[str, Any] | None = None,
+        read_trading_tools: Callable[[Sequence[TradingReadQuery]], Awaitable[list[dict[str, Any]]]] | None = None,
     ) -> OrchestratorResult:
         started = time.perf_counter()
         outputs: dict[str, AgentOutput] = {}
@@ -125,9 +127,23 @@ class Orchestrator:
 
         upstream = dict(shared_research) if shared_research is not None else _dump(outputs)
 
-        reasons = await self._run_stage(
-            ("chief_decision",), ctx.with_upstream(upstream), sem, outputs
-        )
+        if read_trading_tools is not None:
+            ctx = replace(ctx, inputs={**ctx.inputs, "trading_tools": {"queries_available": True}})
+        reasons = await self._run_stage(("chief_decision",), ctx.with_upstream(upstream), sem, outputs)
+        chief = cast(ChiefDecisionOutput | None, outputs.get("chief_decision"))
+        if chief is not None and chief.trading_queries:
+            if read_trading_tools is None:
+                reasons = ["trading_queries_unavailable"]
+            else:
+                findings = await read_trading_tools(chief.trading_queries)
+                ctx = replace(ctx, inputs={
+                    **ctx.inputs, "trading_tools": {"queries_available": False, "results": findings},
+                })
+                del outputs["chief_decision"]
+                reasons = await self._run_stage(("chief_decision",), ctx.with_upstream(upstream), sem, outputs)
+                chief = cast(ChiefDecisionOutput | None, outputs.get("chief_decision"))
+                if chief is not None and chief.trading_queries:
+                    reasons = ["trading_query_round_exhausted"]
         if reasons:
             return await self._finalize(
                 ctx, outputs, Decision.NO_TRADE.value, True, reasons, started
