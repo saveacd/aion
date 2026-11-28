@@ -12,6 +12,7 @@ from aion.exchange.errors import ExchangeTimeout
 from aion.exchange.orders import OrderAck
 from aion.execution.reconcile import reconcile
 from aion.models.account import PositionSnapshot, ReconciliationRun
+from aion.models.autopilot import LivePosition
 from aion.models.trading import Order
 
 D = Decimal
@@ -56,6 +57,8 @@ class FakeSession:
             return FakeResult(self.orders)
         if entity is PositionSnapshot:
             return FakeResult(self.positions)
+        if entity is LivePosition:
+            return FakeResult([row for row in self.positions if isinstance(row, LivePosition)])
         return FakeResult([])
 
 
@@ -65,15 +68,20 @@ class FakeClient:
         orders: list[OrderAck] | None = None,
         positions: list[Any] | None = None,
         error: Exception | None = None,
+        algo_orders: list[OrderAck] | None = None,
     ) -> None:
         self._orders = orders or []
         self._positions = positions or []
         self.error = error
+        self._algo_orders = algo_orders or []
 
     async def open_orders(self, symbol: str | None = None) -> list[OrderAck]:
         if self.error is not None:
             raise self.error
         return list(self._orders)
+
+    async def open_algo_orders(self, symbol: str | None = None) -> list[OrderAck]:
+        return list(self._algo_orders)
 
     async def positions(self, symbol: str | None = None) -> list[Any]:
         if self.error is not None:
@@ -267,6 +275,23 @@ def test_live_reconciliation_does_not_mistake_exchange_snapshots_for_local_ledge
 
     assert result.blocking is True
     assert any(problem["kind"] == "unknown_exchange_position" for problem in result.differences)
+
+
+def test_algo_stop_only_counts_as_protection_while_active() -> None:
+    position = LivePosition(symbol="BTCUSDT", position_side="LONG", quantity=D("0.5"))
+    order = make_order("aion-stop", status="ACKNOWLEDGED", exchange_id="algo:1", order_type="STOP_MARKET")
+    for status in ("NEW", "TRIGGERED"):
+        algo = OrderAck(
+            symbol="BTCUSDT", side="SELL", position_side="LONG", order_type="STOP_MARKET", status=status,
+            client_order_id=order.client_order_id, order_id="algo:1", close_position=True,
+        )
+        session = FakeSession(orders=[order], positions=[position])
+        client = FakeClient(positions=[make_position()], algo_orders=[algo])
+        result = run(reconcile(client, session, mode="TESTNET"))
+        assert result.blocking == (status == "TRIGGERED")
+        assert [problem["kind"] for problem in result.differences] == (
+            ["missing_protection"] if status == "TRIGGERED" else []
+        )
 
 
 def test_user_reconcile_does_not_supersede_global_incidents() -> None:

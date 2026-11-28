@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import datetime as dt
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from decimal import Decimal, InvalidOperation
 from typing import Any
+
+from aion.exchange.errors import BinanceAPIError, ExchangeNetworkError
 
 D = Decimal
 D0 = D("0")
@@ -38,6 +40,7 @@ class OrderAck:
     position_side: str | None = None
     update_time_ms: int | None = None
     raw: dict[str, Any] = field(default_factory=dict, compare=False, repr=False)
+    actual_order_id: str | None = None
 
     @property
     def remaining_qty(self) -> Decimal:
@@ -58,12 +61,44 @@ def parse_order(payload: dict[str, Any]) -> OrderAck:
         avg_price=to_decimal(payload.get("avgPrice")),
         price=to_decimal(payload.get("price")),
         stop_price=to_decimal(payload["stopPrice"]) if payload.get("stopPrice") else None,
-        reduce_only=bool(payload.get("reduceOnly", False)),
-        close_position=bool(payload.get("closePosition", False)),
+        reduce_only=payload.get("reduceOnly") in (True, "true"),
+        close_position=payload.get("closePosition") in (True, "true"),
         position_side=payload.get("positionSide"),
         update_time_ms=int(update_time) if update_time is not None else None,
         raw=dict(payload),
     )
+
+
+def _numeric_order_id(value: Any) -> str | None:
+    candidate = str(value)
+    return candidate if candidate.isascii() and candidate.isdecimal() and candidate.lstrip("0") else None
+
+
+def _algo_id(value: Any) -> str | None:
+    order_id = _numeric_order_id(value)
+    return f"algo:{order_id}" if order_id else None
+
+
+def parse_algo_order(payload: dict[str, Any]) -> OrderAck:
+    ack = parse_order({
+        **payload, "clientOrderId": payload.get("clientAlgoId"), "status": payload.get("algoStatus"),
+        "type": payload.get("orderType"), "origQty": payload.get("quantity"), "stopPrice": payload.get("triggerPrice"),
+    })
+    actual = _numeric_order_id(payload.get("actualOrderId"))
+    return replace(
+        ack, order_id=_algo_id(payload.get("algoId")), raw=dict(payload),
+        actual_order_id=actual, status="TRIGGERED" if actual else ack.status,
+    )
+
+
+def _algo_reference(order_id: str | None, client_order_id: str | None) -> dict[str, Any]:
+    if order_id is not None:
+        if not order_id.startswith("algo:") or not order_id[5:].isdigit():
+            raise ValueError("Expected a Binance Algo order ID")
+        return {"algoId": order_id[5:]}
+    if client_order_id:
+        return {"clientAlgoId": client_order_id}
+    raise ValueError("An Algo order reference is required")
 
 
 @dataclass(frozen=True, slots=True)
@@ -121,6 +156,21 @@ class OrdersAPI:
         client_order_id: str | None = None,
         position_side: str | None = None,
     ) -> OrderAck:
+        if close_position and order_type in {"STOP_MARKET", "TAKE_PROFIT_MARKET"}:
+            if stop_price is None:
+                raise ValueError("Close-all protection requires a trigger price")
+            params: dict[str, Any] = {
+                "algoType": "CONDITIONAL", "symbol": symbol, "side": side, "type": order_type,
+                "closePosition": "true", "triggerPrice": str(stop_price),
+            }
+            if position_side:
+                params["positionSide"] = position_side
+            if working_type:
+                params["workingType"] = working_type
+            if client_order_id:
+                params["clientAlgoId"] = client_order_id
+            payload = await self._signed_request("POST", "/fapi/v1/algoOrder", params)  # type: ignore[attr-defined]
+            return parse_algo_order(payload)
         params: dict[str, Any] = {
             "symbol": symbol,
             "side": side,
@@ -155,6 +205,8 @@ class OrdersAPI:
         order_id: str | None = None,
         client_order_id: str | None = None,
     ) -> OrderAck:
+        if order_id is not None and order_id.startswith("algo:"):
+            return await self.cancel_algo_order(symbol=symbol, order_id=order_id)
         params: dict[str, Any] = {"symbol": symbol}
         if order_id is not None:
             params["orderId"] = order_id
@@ -197,6 +249,8 @@ class OrdersAPI:
         order_id: str | None = None,
         client_order_id: str | None = None,
     ) -> OrderAck:
+        if order_id is not None and order_id.startswith("algo:"):
+            return await self.query_algo_order(symbol=symbol, order_id=order_id)
         params: dict[str, Any] = {"symbol": symbol}
         if order_id is not None:
             params["orderId"] = order_id
@@ -204,6 +258,57 @@ class OrdersAPI:
             params["origClientOrderId"] = client_order_id
         payload = await self._signed_request("GET", "/fapi/v1/order", params)  # type: ignore[attr-defined]
         return parse_order(payload)
+
+    async def query_algo_order(
+        self, *, symbol: str, order_id: str | None = None, client_order_id: str | None = None,
+    ) -> OrderAck:
+        params = _algo_reference(order_id, client_order_id)
+        payload = await self._signed_request("GET", "/fapi/v1/algoOrder", params)  # type: ignore[attr-defined]
+        ack = parse_algo_order(payload)
+        if (
+            ack.symbol != symbol or (order_id and ack.order_id != order_id)
+            or (client_order_id and ack.client_order_id != client_order_id)
+        ):
+            raise ExchangeNetworkError("Binance returned a different Algo order")
+        if ack.actual_order_id is None:
+            return ack
+        triggering = replace(ack, status="TRIGGERED")
+        try:
+            actual = await self.query_order(symbol=symbol, order_id=ack.actual_order_id)
+        except (BinanceAPIError, ExchangeNetworkError):
+            return triggering
+        if (
+            actual.order_id != ack.actual_order_id or actual.symbol != ack.symbol or actual.side != ack.side
+            or actual.position_side != ack.position_side
+            or actual.status not in {"FILLED", "CANCELED", "EXPIRED", "EXPIRED_IN_MATCH", "REJECTED"}
+        ):
+            return triggering
+        return replace(
+            ack, status=actual.status, executed_qty=actual.executed_qty, avg_price=actual.avg_price,
+            update_time_ms=actual.update_time_ms or ack.update_time_ms,
+        )
+
+    async def cancel_algo_order(
+        self, *, symbol: str, order_id: str | None = None, client_order_id: str | None = None,
+    ) -> OrderAck:
+        params = _algo_reference(order_id, client_order_id)
+        payload = await self._signed_request("DELETE", "/fapi/v1/algoOrder", params)  # type: ignore[attr-defined]
+        returned_id = _algo_id(payload.get("algoId"))
+        returned_client_id = payload.get("clientAlgoId")
+        if (
+            str(payload.get("code")) != "200" or not returned_id
+            or (order_id and returned_id != order_id) or (client_order_id and returned_client_id != client_order_id)
+        ):
+            raise ExchangeNetworkError("Binance did not confirm the requested Algo cancellation")
+        return OrderAck(
+            symbol=symbol, status="CANCELED", order_type="", side="",
+            order_id=returned_id, client_order_id=returned_client_id,
+        )
+
+    async def open_algo_orders(self, symbol: str | None = None) -> list[OrderAck]:
+        params = {"symbol": symbol} if symbol else {}
+        payload = await self._signed_request("GET", "/fapi/v1/openAlgoOrders", params)  # type: ignore[attr-defined]
+        return [parse_algo_order(item) for item in payload]
 
     async def open_orders(self, symbol: str | None = None) -> list[OrderAck]:
         params: dict[str, Any] = {}

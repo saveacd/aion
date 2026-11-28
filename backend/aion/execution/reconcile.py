@@ -153,6 +153,8 @@ async def reconcile(
 
     try:
         exchange_orders = list(await client.open_orders())
+        if mode in {"TESTNET", "MAINNET"}:
+            exchange_orders.extend(await client.open_algo_orders())
         exchange_positions = [
             position for position in await client.positions() if _dec(position.quantity) != D0
         ]
@@ -277,6 +279,7 @@ async def reconcile(
 
         has_stop = any(
             _matches_position(candidate, key)
+            and getattr(candidate, "status", "") in {"NEW", "PARTIALLY_FILLED"}
             and str(getattr(candidate, "order_type", "")).upper() in STOP_TYPES
             and bool(
                 getattr(candidate, "reduce_only", False)

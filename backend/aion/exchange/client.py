@@ -176,7 +176,7 @@ class BinanceFuturesClient(MarketAPI, AccountAPI, OrdersAPI):
             # The execution engine confirms ambiguous writes by order lookup.
             order_write = (
                 method.upper() in {"POST", "PUT", "DELETE"}
-                and path in {"/fapi/v1/order", "/fapi/v1/batchOrders"}
+                and path in {"/fapi/v1/order", "/fapi/v1/batchOrders", "/fapi/v1/algoOrder"}
             )
 
             if response.status_code < 400 and not self._is_error_payload(payload):
@@ -215,6 +215,8 @@ class BinanceFuturesClient(MarketAPI, AccountAPI, OrdersAPI):
         if not isinstance(payload, dict):
             return False
         code = payload.get("code")
+        if isinstance(code, str) and code.startswith("-") and code[1:].isdigit():
+            return True
         return isinstance(code, int) and not isinstance(code, bool) and code < 0
 
     # --------------------------------------------------------------- weight

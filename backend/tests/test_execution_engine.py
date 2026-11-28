@@ -142,6 +142,9 @@ class FakeBroker:
     async def open_orders(self, symbol: str | None = None) -> list[OrderAck]:
         return list(self.open_orders_result)
 
+    async def open_algo_orders(self, symbol: str | None = None) -> list[OrderAck]:
+        return []
+
 
 # ------------------------------------------------------------------ fixtures
 def make_intent(**overrides: Any) -> TradeIntent:
@@ -571,6 +574,79 @@ def test_binance_cancel_never_replays_ambiguous_write() -> None:
     assert calls == ["DELETE"]
 
 
+def test_binance_algo_protection_preserves_ids_and_confirms_child_fill() -> None:
+    import httpx
+
+    from aion.exchange.client import BinanceFuturesClient
+
+    calls = []
+    actual_status = "NEW"
+    ambiguous = False
+    algo = {
+        "algoId": 42, "clientAlgoId": "protect-42", "symbol": "BTCUSDT", "side": "SELL",
+        "orderType": "STOP_MARKET", "algoStatus": "NEW", "positionSide": "BOTH",
+        "triggerPrice": "19000", "closePosition": True, "quantity": "0",
+    }
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        params = request.url.params
+        calls.append((request.method, path))
+        assert request.headers["X-MBX-APIKEY"] == "test-key" and params["signature"]
+        if path == "/fapi/v1/algoOrder":
+            if request.method == "POST":
+                assert params["algoType"] == "CONDITIONAL" and params["clientAlgoId"] == "protect-42"
+                assert params["triggerPrice"] == "19000" and params["closePosition"] == "true"
+                assert "quantity" not in params and "reduceOnly" not in params and "stopPrice" not in params
+                if ambiguous:
+                    return httpx.Response(503, json={"code": "-1007", "msg": "execution status unknown"})
+                return httpx.Response(200, json=algo)
+            assert params.get("algoId") == "42" or params.get("clientAlgoId") == "protect-42"
+            if request.method == "DELETE":
+                return httpx.Response(200, json={"algoId": 42, "clientAlgoId": "protect-42", "code": "200"})
+            return httpx.Response(200, json={**algo, "algoStatus": "FINISHED", "actualOrderId": "77"})
+        if path == "/fapi/v1/openAlgoOrders":
+            return httpx.Response(200, json=[algo])
+        assert path == "/fapi/v1/order"
+        if params["orderId"] == "77":
+            return httpx.Response(200, json={
+                "orderId": 77, "symbol": "BTCUSDT", "side": "SELL", "positionSide": "BOTH",
+                "type": "MARKET", "status": actual_status,
+                "executedQty": "0.01" if actual_status == "FILLED" else "0",
+                "avgPrice": "18999" if actual_status == "FILLED" else "0",
+            })
+        assert params["orderId"] == "24" and request.method == "DELETE"
+        return httpx.Response(200, json={"orderId": 24, "status": "CANCELED"})
+
+    async def scenario() -> None:
+        nonlocal actual_status, ambiguous
+        client = BinanceFuturesClient("test-key", "test-secret", transport=httpx.MockTransport(handler))
+        params = {
+            "symbol": "BTCUSDT", "side": "SELL", "order_type": "STOP_MARKET", "close_position": True,
+            "stop_price": D("19000"), "client_order_id": "protect-42", "position_side": "BOTH",
+        }
+        try:
+            assert (await client.new_order(**params)).order_id == "algo:42"
+            assert (await client.open_algo_orders("BTCUSDT"))[0].stop_price == D("19000")
+            pending = await client.query_algo_order(symbol="BTCUSDT", client_order_id="protect-42")
+            assert pending.status == "TRIGGERED" and pending.executed_qty == 0
+            actual_status = "FILLED"
+            filled = await client.query_order(symbol="BTCUSDT", order_id="algo:42")
+            assert filled.order_id == "algo:42" and filled.actual_order_id == "77"
+            assert filled.status == "FILLED" and filled.executed_qty == D("0.01") and filled.avg_price == D("18999")
+            canceled = await client.cancel_order(symbol="BTCUSDT", order_id="algo:42")
+            assert canceled.status == "CANCELED" and canceled.order_id == "algo:42"
+            assert (await client.cancel_order(symbol="BTCUSDT", order_id="24")).order_id == "24"
+            ambiguous = True
+            with pytest.raises(BinanceAPIError):
+                await client.new_order(**params)
+        finally:
+            await client.aclose()
+
+    run(scenario())
+    assert calls.count(("POST", "/fapi/v1/algoOrder")) == 2
+
+
 @pytest.mark.asyncio(loop_scope="session")
 @pytest.mark.parametrize("case", ["wrong_position", "wrong_type", "wrong_trigger", "not_reducing", "missing"])
 async def test_live_protection_requires_match_and_can_replace_missing_order(
@@ -609,7 +685,7 @@ async def test_live_protection_requires_match_and_can_replace_missing_order(
         broker.new_order_calls += 1
         return OrderAck(
             symbol="BTCUSDT", side="SELL", status="NEW", order_type="STOP_MARKET",
-            order_id="replacement", client_order_id=kwargs["client_order_id"],
+            order_id="algo:321", client_order_id=kwargs["client_order_id"],
             position_side="LONG", stop_price=D("19000"), close_position=True,
         )
 
@@ -617,7 +693,7 @@ async def test_live_protection_requires_match_and_can_replace_missing_order(
     await ensure_protection(broker, get_sessionmaker(), position.id)
     await db_session.refresh(position)
     if case == "missing":
-        assert position.protection_status == "ACTIVE" and position.sl_order_id == "replacement"
+        assert position.protection_status == "ACTIVE" and position.sl_order_id == "algo:321"
         assert broker.new_order_calls == 1
         assert len(list(await db_session.scalars(select(Order)))) == 2
     else:
@@ -651,17 +727,19 @@ async def test_managed_protection_recovers_request_after_worker_stops(
             prior = await verify.scalar(select(Order).where(Order.client_order_id == client_ids[0]))
             assert prior.status == "SUBMITTED"
             claim = await verify.scalar(select(OrderEvent).where(OrderEvent.order_id == prior.id))
-            assert claim.payload == {"position_id": str(position_id), "label": "sl"}
+            assert claim.payload == {"position_id": str(position_id), "label": "sl", "transport": "algo"}
         raise asyncio.CancelledError
 
     async def query(**kwargs):
-        assert kwargs.get("client_order_id") == client_ids[0] or kwargs.get("order_id") == "recovered-stop"
+        assert kwargs.get("client_order_id") == client_ids[0] or kwargs.get("order_id") == "algo:512"
         if not exchange_available:
             raise ExchangeTimeout("not confirmed")
         return OrderAck(
             symbol="BTCUSDT", side="SELL", status=exchange_status, order_type="STOP_MARKET",
-            order_id="recovered-stop", client_order_id=client_ids[0], position_side="LONG",
+            order_id="algo:512", client_order_id=client_ids[0], position_side="LONG",
             stop_price=D("19000"), close_position=True, avg_price=D("19000"),
+            actual_order_id="513" if exchange_status == "FILLED" else None,
+            executed_qty=D("0.01") if exchange_status == "FILLED" else D(0),
         )
 
     async def empty(**_):
@@ -671,7 +749,8 @@ async def test_managed_protection_recovers_request_after_worker_stops(
         pass
 
     broker = SimpleNamespace(
-        open_orders=empty, positions=empty, user_trades=empty, new_order=place, query_order=query, aclose=aclose,
+        open_orders=empty, open_algo_orders=empty, positions=empty, user_trades=empty,
+        new_order=place, query_order=query, query_algo_order=query, aclose=aclose,
     )
 
     async def resolve(*_, **__):
@@ -695,8 +774,12 @@ async def test_managed_protection_recovers_request_after_worker_stops(
     orders = list(await db_session.scalars(select(Order).where(Order.user_id == trader_user.id)))
     assert len(client_ids) == len(orders) == 1
     assert orders[0].status == ("ACKNOWLEDGED" if exchange_status == "NEW" else "FILLED")
-    assert position.sl_order_id == orders[0].exchange_order_id == "recovered-stop"
+    assert position.sl_order_id == orders[0].exchange_order_id == "algo:512"
     assert position.protection_status == ("ACTIVE" if exchange_status == "NEW" else "CLOSED")
+    if exchange_status == "FILLED":
+        assert position.exit_order_id == orders[0].id
+        fill = await db_session.scalar(select(Fill).where(Fill.order_id == orders[0].id))
+        assert fill.quantity == D("0.01") and fill.price == D("19000")
 
 
 @pytest.mark.asyncio(loop_scope="session")
@@ -868,7 +951,7 @@ async def test_account_sync_recovers_exit_after_process_stops(settings, trader_u
     async def resolve(*args, **kwargs):
         return SimpleNamespace(
             positions=positions, new_order=submit, query_order=query, cancel_order=cancel,
-            account_info=account_info, open_orders=empty, user_trades=empty, aclose=close,
+            account_info=account_info, open_orders=empty, open_algo_orders=empty, user_trades=empty, aclose=close,
         )
 
     monkeypatch.setattr(live_trading, "resolve_live_client", resolve)

@@ -193,34 +193,36 @@ async def _with_position_side_fallback(call: Any, position_side: str, **kwargs: 
             return await call(position_side=side, **kwargs)
         except BinanceAPIError as exc:
             last = exc
-            if exc.code not in (-4061, -4059, -1106):
+            if exc.retryable or exc.code not in (-4061, -4059, -1106):
                 raise
     raise last  # type: ignore[misc]
 
 
 async def _pending_protection(
     db: AsyncSession, position: LivePosition, label: str,
-) -> Order | None:
+) -> tuple[Order, str | None] | None:
     result = select(OrderEvent.id).where(
         OrderEvent.order_id == Order.id, OrderEvent.event_type == "PROTECTION_RESULT",
     ).correlate(Order).exists()
-    return await db.scalar(
-        select(Order).join(OrderEvent).where(
+    claim = (await db.execute(
+        select(Order, OrderEvent.payload["transport"].as_string()).join(OrderEvent).where(
             Order.user_id == position.user_id, Order.mode == position.mode,
             Order.symbol == position.symbol, Order.position_side == position.position_side,
             Order.purpose == "PROTECTIVE", OrderEvent.event_type == "PROTECTION_REQUEST",
             OrderEvent.payload["position_id"].as_string() == str(position.id),
             OrderEvent.payload["label"].as_string() == label, ~result,
         ).order_by(Order.created_at.desc(), Order.id.desc()).limit(1)
-    )
+    )).first()
+    return (claim[0], claim[1]) if claim is not None else None
 
 
 async def _query_protection(
     client: BinanceFuturesClient, symbol: str, *, order_id: str | None = None,
-    client_order_id: str | None = None,
+    client_order_id: str | None = None, transport: str | None = None,
 ) -> OrderAck | None:
     try:
-        return await client.query_order(symbol=symbol, order_id=order_id, client_order_id=client_order_id)
+        query = client.query_algo_order if transport == "algo" else client.query_order
+        return await query(symbol=symbol, order_id=order_id, client_order_id=client_order_id)
     except (BinanceAPIError, ExchangeNetworkError, ExchangeTimeout):
         return None
 
@@ -281,7 +283,7 @@ async def _submit_protection(
     await db.flush()
     db.add(OrderEvent(
         order_id=order.id, event_type="PROTECTION_REQUEST", to_status=order.status,
-        payload={"position_id": str(position.id), "label": label},
+        payload={"position_id": str(position.id), "label": label, "transport": "algo"},
     ))
     position.protection_status = "UNKNOWN"
     position.last_error = "保护单待交易所确认。"
@@ -309,7 +311,7 @@ async def _submit_protection(
         if not exc.retryable and exc.code is not None:
             return order, await _confirm_protection(db, position, order, None, rejected=exc.code)
     if ack is None:
-        ack = await _query_protection(client, order.symbol, client_order_id=order.client_order_id)
+        ack = await _query_protection(client, order.symbol, client_order_id=order.client_order_id, transport="algo")
     return order, await _confirm_protection(db, position, order, ack)
 
 
@@ -389,7 +391,9 @@ async def _ensure_protection_in_session(
     open_orders = None
     if not recover_only:
         with contextlib.suppress(BinanceAPIError, ExchangeNetworkError, ExchangeTimeout):
-            open_orders = await client.open_orders(symbol=position.symbol)
+            legacy = await client.open_orders(symbol=position.symbol)
+            algo = await client.open_algo_orders(symbol=position.symbol)
+            open_orders = legacy + algo
 
     expected = 0
     confirmed = 0
@@ -402,14 +406,17 @@ async def _ensure_protection_in_session(
         if configured is None:
             continue
         price = D(configured)
-        claim = await _pending_protection(db, position, label)
-        if recover_only and claim is None:
+        pending_order = await _pending_protection(db, position, label)
+        if recover_only and pending_order is None:
             continue
         expected += 1
-        if claim is not None:
+        if pending_order is not None:
+            claim, transport = pending_order
             ack = next((o for o in open_orders or [] if o.client_order_id == claim.client_order_id), None)
             if ack is None:
-                ack = await _query_protection(client, position.symbol, client_order_id=claim.client_order_id)
+                ack = await _query_protection(
+                    client, position.symbol, client_order_id=claim.client_order_id, transport=transport,
+                )
             state = await _confirm_protection(db, position, claim, ack)
             if state is None:
                 pending.append(label)
@@ -717,14 +724,9 @@ async def execute_live_entry(
 
 
 async def _resolve_exit_reason(
-    client: BinanceFuturesClient, position: LivePosition
-) -> tuple[str, Decimal, str | None]:
-    """Find which protective order closed a vanished position.
-
-    Returns ``(reason, exit_price, exchange_order_id)``. The exit price and
-    order id let the caller book the REAL fill (price, fees, realized PnL)
-    instead of a placeholder at the entry price (audit BUG-07).
-    """
+    client: BinanceFuturesClient, position: LivePosition,
+) -> tuple[str, OrderAck | None]:
+    """Find which protective order has confirmed execution evidence."""
     for order_id, reason in (
         (position.sl_order_id, "SL"),
         (position.tp_order_id, "TP"),
@@ -735,9 +737,13 @@ async def _resolve_exit_reason(
             ack = await client.query_order(symbol=position.symbol, order_id=order_id)
         except (BinanceAPIError, ExchangeNetworkError, ExchangeTimeout):
             continue
-        if str(ack.status).upper() == "FILLED" and D(ack.avg_price) > 0:
-            return reason, D(ack.avg_price), ack.order_id
-    return "SYNC", D(position.entry_price), None
+        if (
+            ack.status == "FILLED" and ack.avg_price > D0 and ack.order_id == order_id
+            and ack.symbol == position.symbol and ack.side == _exit_side(position.position_side)
+            and ack.position_side in (position.position_side, "BOTH")
+        ):
+            return reason, ack
+    return "SYNC", None
 
 
 @dataclass(frozen=True, slots=True)
@@ -892,13 +898,54 @@ async def _cancel_exit_protection(
     for protective_id in (position.sl_order_id, position.tp_order_id):
         if protective_id and protective_id != exit_exchange_id:
             with contextlib.suppress(BinanceAPIError, ExchangeNetworkError, ExchangeTimeout):
-                await client.cancel_order(symbol=position.symbol, order_id=protective_id)
+                ack = await client.cancel_order(symbol=position.symbol, order_id=protective_id)
+                if protective_id.startswith("algo:") and ack.status == "CANCELED" and ack.order_id == protective_id:
+                    await db.execute(update(Order).where(
+                        Order.user_id == position.user_id, Order.mode == position.mode, Order.symbol == position.symbol,
+                        Order.exchange_order_id == protective_id, Order.purpose == "PROTECTIVE",
+                        Order.status.not_in(TERMINAL_STATES),
+                    ).values(status=OrderState.CANCELED.value, terminal_at=utcnow()))
     for label in ("sl", "tp"):
         pending = await _pending_protection(db, position, label)
         if pending is not None:
+            order, transport = pending
+            cancel = client.cancel_algo_order if transport == "algo" else client.cancel_order
             with contextlib.suppress(BinanceAPIError, ExchangeNetworkError, ExchangeTimeout):
-                ack = await client.cancel_order(symbol=position.symbol, client_order_id=pending.client_order_id)
-                await _confirm_protection(db, position, pending, ack)
+                ack = await cancel(symbol=position.symbol, client_order_id=order.client_order_id)
+                if transport == "algo":
+                    ack = await _query_protection(
+                        client, position.symbol, client_order_id=order.client_order_id, transport=transport,
+                    )
+                await _confirm_protection(db, position, order, ack)
+
+
+async def _record_triggered_protection(
+    db: AsyncSession, position: LivePosition, ack: OrderAck, pnl: Decimal, fee: Decimal,
+) -> None:
+    order = await db.scalar(select(Order).where(
+        Order.user_id == position.user_id, Order.mode == position.mode, Order.symbol == position.symbol,
+        Order.exchange_order_id == ack.order_id, Order.purpose == "PROTECTIVE",
+    ).with_for_update())
+    if order is None:
+        return
+    previous = order.status
+    if can_transition(previous, OrderState.FILLED):
+        order.status = OrderState.FILLED.value
+    order.terminal_at = order.terminal_at or utcnow()
+    order.filled_quantity = max(order.filled_quantity, ack.executed_qty)
+    order.avg_fill_price = ack.avg_price
+    position.exit_order_id = order.id
+    db.add(OrderEvent(
+        order_id=order.id, event_type="PROTECTION_TRIGGERED", from_status=previous, to_status=order.status,
+        payload={"actual_order_id": ack.actual_order_id},
+    ))
+    db.add(Fill(
+        order_id=order.id, exchange_trade_id=f"{order.id.hex}:algo:{ack.actual_order_id}",
+        symbol=order.symbol, side=order.side, price=ack.avg_price, quantity=position.quantity,
+        quote_quantity=ack.avg_price * position.quantity, commission=fee, commission_asset="USDT",
+        realized_pnl=pnl, is_maker=False,
+        traded_at=dt.datetime.fromtimestamp(ack.update_time_ms / 1000, dt.UTC) if ack.update_time_ms else utcnow(),
+    ))
 
 
 async def _record_live_close(
@@ -1129,18 +1176,29 @@ async def _close_live_position(
                     position = await db.get(LivePosition, position.id)
                     if position is None or position.status != "OPEN":
                         return False
-                reason, exit_price, exit_exchange_id = await _resolve_exit_reason(client, position)
-                if exit_exchange_id is None:
+                reason, triggered = await _resolve_exit_reason(client, position)
+                if triggered is None or triggered.order_id is None:
                     return False
-                realized, fee = await _recent_trades(client, position.symbol, exit_exchange_id)
+                exit_price = D(triggered.avg_price)
+                realized = None
+                fee = D0
+                if triggered.actual_order_id is None or triggered.executed_qty == D(position.quantity):
+                    realized, fee = await _recent_trades(
+                        client, position.symbol, triggered.actual_order_id or triggered.order_id,
+                        executed_qty=triggered.executed_qty if triggered.actual_order_id else None,
+                    )
                 async with session_factory() as db:
                     fresh = await db.get(LivePosition, position.id, with_for_update=True)
                     if fresh is None or fresh.status != "OPEN" or fresh.exit_order_id is not None:
                         return False
-                    await _cancel_exit_protection(client, db, fresh, exit_exchange_id)
+                    if triggered.actual_order_id and triggered.executed_qty < D(fresh.quantity):
+                        return False
+                    await _cancel_exit_protection(client, db, fresh, triggered.order_id)
                     pnl = await _record_live_close(
                         db, fresh, reason=reason, exit_price=exit_price, realized=realized, exit_fee=fee,
                     )
+                    if triggered.actual_order_id:
+                        await _record_triggered_protection(db, fresh, triggered, pnl, fee)
                     await db.commit()
             else:
                 rules = await _rules(client, position.symbol) if agent_request and agent_request.percentage < 100 else None
@@ -1295,6 +1353,7 @@ async def _sync_user_mode(
                     orders_by_symbol[pos.symbol] = []
                     with contextlib.suppress(BinanceAPIError, ExchangeNetworkError, ExchangeTimeout):
                         orders_by_symbol[pos.symbol] = await client.open_orders(symbol=pos.symbol)
+                        orders_by_symbol[pos.symbol] += await client.open_algo_orders(symbol=pos.symbol)
                 side = pos.position_side
                 if side == "BOTH":
                     side = "LONG" if pos.quantity > 0 else "SHORT"

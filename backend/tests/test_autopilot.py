@@ -831,7 +831,7 @@ async def test_reviewed_agent_exit_uses_durable_reduce_order(settings, trader_us
         assert kwargs["allow_operator_fallback"] is False
         return SimpleNamespace(
             positions=positions, new_order=submit, query_order=query, cancel_order=cancel,
-            user_trades=trades, open_orders=open_orders, aclose=aclose,
+            user_trades=trades, open_orders=open_orders, open_algo_orders=trades, aclose=aclose,
         )
 
     monkeypatch.setattr("aion.services.autopilot.resolve_provider_config", provider)
