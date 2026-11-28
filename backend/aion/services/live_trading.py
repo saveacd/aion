@@ -328,7 +328,8 @@ async def ensure_protection(
 
 
 async def _recent_trades(
-    client: BinanceFuturesClient, symbol: str, order_id: str | None
+    client: BinanceFuturesClient, symbol: str, order_id: str | None,
+    *, executed_qty: Decimal | None = None,
 ) -> tuple[Decimal | None, Decimal]:
     """(realized_pnl, commission) for one exchange order, when available."""
     try:
@@ -336,7 +337,7 @@ async def _recent_trades(
     except (BinanceAPIError, ExchangeNetworkError, ExchangeTimeout):
         return None, D0
     matched = [t for t in trades if order_id and t.order_id == str(order_id)]
-    if not matched:
+    if not matched or (executed_qty is not None and sum((t.qty for t in matched), D0) != executed_qty):
         return None, D0
     return sum((t.realized_pnl for t in matched), D0), sum((t.commission for t in matched), D0)
 
@@ -583,6 +584,7 @@ async def close_live_position(
     *,
     reason: str = "MANUAL",
     allow_operator_fallback: bool = True,
+    recover_only: bool = False,
 ) -> bool:
     """Serialize manual and patrol exits for this managed position."""
     async with distributed_lock(f"live-exit:{position_id}", wait_seconds=0) as acquired:
@@ -590,8 +592,225 @@ async def close_live_position(
             return False
         return await _close_live_position(
             session_factory, settings, position_id, reason=reason,
-            allow_operator_fallback=allow_operator_fallback,
+            allow_operator_fallback=allow_operator_fallback, recover_only=recover_only,
         )
+
+
+def _matching_live_position(
+    positions: list[Any], symbol: str, position_side: str,
+) -> Any | None:
+    return next((
+        row for row in positions
+        if row.symbol == symbol and row.quantity != D0
+        and (
+            row.position_side == position_side
+            or (row.position_side == "BOTH" and (row.quantity > D0) == (position_side == "LONG"))
+        )
+    ), None)
+
+
+async def _claim_live_exit(
+    session_factory: async_sessionmaker[AsyncSession], position_id: uuid.UUID,
+    live_quantity: Decimal, reason: str,
+) -> Order | None:
+    async with session_factory() as db:
+        position = await db.get(LivePosition, position_id, with_for_update=True)
+        if position is None or position.status != "OPEN" or position.exit_order_id is not None:
+            return None
+        order = Order(
+            client_order_id=f"aion-exit-{uuid.uuid4().hex[:25]}",
+            user_id=position.user_id, mode=position.mode, intent_id=position.intent_id,
+            symbol=position.symbol, side=_exit_side(position.position_side),
+            position_side=position.position_side, order_type="MARKET", purpose="EXIT", reduce_only=True,
+            quantity=min(live_quantity, D(position.quantity)), status=OrderState.SUBMITTED.value,
+            time_in_force="GTC", submit_attempts=1, submitted_at=utcnow(),
+        )
+        db.add(order)
+        await db.flush()
+        position.exit_order_id = order.id
+        db.add(OrderEvent(
+            order_id=order.id, event_type="EXIT_REQUEST", to_status=order.status,
+            payload={"position_id": str(position.id), "reason": reason},
+        ))
+        await db.commit()
+        return order
+
+
+async def _query_live_exit(client: BinanceFuturesClient, order: Order) -> OrderAck | None:
+    try:
+        return await client.query_order(
+            symbol=order.symbol, order_id=order.exchange_order_id,
+            client_order_id=None if order.exchange_order_id else order.client_order_id,
+        )
+    except (BinanceAPIError, ExchangeNetworkError, ExchangeTimeout):
+        return None
+
+
+def _matches_exit_order(order: Order, ack: OrderAck) -> bool:
+    return (
+        ack.symbol == order.symbol and ack.side == order.side and ack.order_type == order.order_type
+        and (not ack.client_order_id or ack.client_order_id == order.client_order_id)
+        and (not order.exchange_order_id or not ack.order_id or ack.order_id == order.exchange_order_id)
+        and (not ack.position_side or ack.position_side in {order.position_side, "BOTH"})
+        and (ack.orig_qty == D0 or ack.orig_qty == order.quantity)
+    )
+
+
+async def _cancel_exit_protection(
+    client: BinanceFuturesClient, position: LivePosition, exit_exchange_id: str | None,
+) -> None:
+    for protective_id in (position.sl_order_id, position.tp_order_id):
+        if protective_id and protective_id != exit_exchange_id:
+            with contextlib.suppress(BinanceAPIError, ExchangeNetworkError, ExchangeTimeout):
+                await client.cancel_order(symbol=position.symbol, order_id=protective_id)
+
+
+async def _record_live_close(
+    db: AsyncSession, position: LivePosition, *, reason: str, exit_price: Decimal,
+    realized: Decimal | None, exit_fee: Decimal,
+) -> Decimal:
+    position.status = "CLOSED"
+    position.exit_reason = reason[:16]
+    position.closed_at = utcnow()
+    position.protection_status = "CLOSED"
+
+    intent = await db.get(TradeIntent, position.intent_id) if position.intent_id else None
+    entry_fee = D0
+    if position.entry_order_id:
+        entry_fee = D(await db.scalar(select(func.coalesce(func.sum(Fill.commission), D0)).where(
+            Fill.order_id == position.entry_order_id,
+        )))
+    quantity = D(position.quantity)
+    gross = (exit_price - D(position.entry_price)) * quantity
+    if position.position_side == "SHORT":
+        gross = -gross
+    pnl = (realized if realized is not None else gross) - exit_fee - entry_fee
+    risk = abs(D(position.entry_price) - D(position.stop_loss)) * quantity if position.stop_loss else D0
+    regime = None
+    if intent is not None and intent.run_id is not None:
+        msg = await db.scalar(select(AgentMessage).where(
+            AgentMessage.run_id == intent.run_id, AgentMessage.agent_name == "market_regime",
+            AgentMessage.status == "OK",
+        ).limit(1))
+        if msg is not None:
+            regime = str((msg.structured or {}).get("regime") or "")[:32] or None
+    db.add(TradeOutcome(
+        user_id=position.user_id, intent_id=position.intent_id, run_id=intent.run_id if intent else None,
+        strategy_id=intent.strategy_id if intent else None, symbol=position.symbol,
+        position_side=position.position_side, quantity=quantity, entry_price=D(position.entry_price),
+        exit_price=exit_price, pnl_usd=pnl, fee_usd=entry_fee + exit_fee,
+        r_multiple=pnl / risk if risk > D0 else None,
+        holding_minutes=D(str((position.closed_at - position.opened_at).total_seconds() / 60)),
+        regime=regime, confidence=intent.confidence if intent else None,
+        exit_reason=reason[:16], opened_at=position.opened_at, closed_at=position.closed_at,
+    ))
+    return pnl
+
+
+async def _apply_live_exit(
+    session_factory: async_sessionmaker[AsyncSession], client: BinanceFuturesClient,
+    position_id: uuid.UUID, order_id: uuid.UUID, ack: OrderAck | None, reason: str,
+    *, rejected_code: int | None = None,
+) -> Decimal | None:
+    async with session_factory() as db:
+        position = await db.get(LivePosition, position_id, with_for_update=True)
+        order = await db.get(Order, order_id, with_for_update=True)
+        if position is None or order is None or position.status != "OPEN" or position.exit_order_id != order.id:
+            return None
+        previous = OrderState(order.status)
+        if rejected_code is not None:
+            target = OrderState.REJECTED
+            order.error_code = str(rejected_code)
+            executed = D0
+        elif ack is not None and _matches_exit_order(order, ack):
+            target = from_exchange_status(ack.status)
+            executed = D(ack.executed_qty)
+            if executed < D(order.filled_quantity) or executed > D(order.quantity):
+                return None
+            order.exchange_order_id = ack.order_id or order.exchange_order_id
+            if ack.avg_price > D0:
+                order.avg_fill_price = ack.avg_price
+                order.price = ack.avg_price
+        else:
+            target = OrderState.UNKNOWN
+            executed = D(order.filled_quantity)
+
+        if target is not previous and not can_transition(previous, target):
+            return None
+        order.status = target.value
+        order.filled_quantity = executed
+        order.last_exchange_response = {"source": "exit_reconcile", "status": order.status}
+        if target in TERMINAL_STATES:
+            order.terminal_at = order.terminal_at or utcnow()
+        if target is not previous:
+            db.add(OrderEvent(
+                order_id=order.id, event_type="EXIT_STATUS", from_status=previous.value,
+                to_status=order.status, payload={"reason": reason},
+            ))
+        if target is OrderState.UNKNOWN:
+            await db.commit()
+            return None
+
+        booked_qty, booked_quote, booked_fee, booked_pnl = (await db.execute(select(
+            func.coalesce(func.sum(Fill.quantity), D0), func.coalesce(func.sum(Fill.quote_quantity), D0),
+            func.coalesce(func.sum(Fill.commission), D0), func.coalesce(func.sum(Fill.realized_pnl), D0),
+        ).where(Fill.order_id == order.id))).one()
+        delta = executed - booked_qty
+        if delta < D0 or delta > D(position.quantity):
+            return None
+        if delta == D0:
+            if target in TERMINAL_STATES:
+                position.exit_order_id = None
+            await db.commit()
+            return None
+
+        if ack is None or ack.avg_price <= D0:
+            await db.commit()
+            return None
+        delta_quote = ack.avg_price * executed - booked_quote
+        if delta_quote <= D0:
+            await db.commit()
+            return None
+        exit_price = delta_quote / delta
+        realized, total_fee = await _recent_trades(
+            client, position.symbol, order.exchange_order_id, executed_qty=executed,
+        )
+        fee = max(D0, total_fee - booked_fee)
+        leg_realized = realized - (booked_pnl + booked_fee) if realized is not None else None
+        closes = delta == D(position.quantity)
+        if closes:
+            await _cancel_exit_protection(client, position, order.exchange_order_id)
+            pnl = await _record_live_close(
+                db, position, reason=reason, exit_price=exit_price, realized=leg_realized, exit_fee=fee,
+            )
+        else:
+            gross = (exit_price - D(position.entry_price)) * delta
+            if position.position_side == "SHORT":
+                gross = -gross
+            pnl = (leg_realized if leg_realized is not None else gross) - fee
+            position.quantity = D(position.quantity) - delta
+            position.margin_usd = position.quantity * D(position.entry_price) / position.leverage
+            position.protection_status = "UNKNOWN"
+            if target in TERMINAL_STATES:
+                position.exit_order_id = None
+        db.add(Fill(
+            order_id=order.id, exchange_trade_id=f"exit:{uuid.uuid5(order.id, format(executed, '.12f')).hex}",
+            symbol=order.symbol, side=order.side, price=exit_price, quantity=delta,
+            quote_quantity=delta_quote, commission=fee, commission_asset="USDT",
+            realized_pnl=pnl, is_maker=False, traded_at=utcnow(),
+        ))
+        db.add(OrderEvent(
+            order_id=order.id, event_type="EXIT_FILL_ACCOUNTED", to_status=order.status,
+            payload={"position_id": str(position.id), "quantity": str(delta)},
+        ))
+        await db.commit()
+        if not closes:
+            with contextlib.suppress(ExchangeError):
+                await db.refresh(position, with_for_update=True)
+                if position.status == "OPEN":
+                    await ensure_protection(client, db, position)
+                    await db.commit()
+        return pnl if closes else None
 
 
 async def _close_live_position(
@@ -601,321 +820,100 @@ async def _close_live_position(
     *,
     reason: str,
     allow_operator_fallback: bool,
+    recover_only: bool = False,
 ) -> bool:
-    """Keep exchange-side protection in place until a complete exit is confirmed."""
     async with session_factory() as db:
         position = await db.get(LivePosition, position_id)
         if position is None or position.status != "OPEN":
             return False
-        user_id = position.user_id
-        mode = position.mode
+        pending = await db.get(Order, position.exit_order_id) if position.exit_order_id else None
+        if pending is None and (recover_only or position.exit_order_id is not None):
+            return False
+        if pending is not None:
+            claim = await db.scalar(select(OrderEvent).where(
+                OrderEvent.order_id == pending.id, OrderEvent.event_type == "EXIT_REQUEST",
+            ))
+            if (
+                claim is None or claim.payload.get("position_id") != str(position.id)
+                or pending.user_id != position.user_id or pending.mode != position.mode
+                or pending.symbol != position.symbol or pending.position_side != position.position_side
+                or pending.purpose != "EXIT" or not pending.reduce_only
+                or pending.side != _exit_side(position.position_side)
+            ):
+                return False
+            reason = claim.payload["reason"]
         client = await resolve_live_client(
-            db, settings, user_id, mode, allow_operator_fallback=allow_operator_fallback,
+            db, settings, position.user_id, position.mode, allow_operator_fallback=allow_operator_fallback,
         )
     if client is None:
         return False
 
     try:
-        exchange_positions = await client.positions(symbol=position.symbol)
-        live = next(
-            (
-                p
-                for p in exchange_positions
-                if p.symbol == position.symbol
-                and p.quantity != D0
-                and (
-                    p.position_side == position.position_side
-                    or (p.position_side == "BOTH" and (p.quantity > 0) == (position.position_side == "LONG"))
-                )
-            ),
-            None,
-        )
-        realized: Decimal | None = None
-        exit_fee = D0
-        exit_price = D(position.entry_price)
-        exit_order_pk: uuid.UUID | None = None
-        exit_exchange_id: str | None = None
-
-        if live is None:
-            reason, exit_price, exit_exchange_id = await _resolve_exit_reason(client, position)
-            if exit_exchange_id is None:
-                return False
-            realized, exit_fee = await _recent_trades(client, position.symbol, exit_exchange_id)
+        if pending is not None:
+            ack = await _query_live_exit(client, pending)
+            pnl = await _apply_live_exit(session_factory, client, position.id, pending.id, ack, reason)
         else:
-            exit_client_id = f"aion-exit-{uuid.uuid4().hex[:25]}"
-            requested_qty = min(live.abs_quantity, D(position.quantity))
-            try:
-                ack = await _with_position_side_fallback(
-                    client.new_order,
-                    position.position_side,
-                    symbol=position.symbol,
-                    side=_exit_side(position.position_side),
-                    order_type="MARKET",
-                    quantity=requested_qty,
-                    client_order_id=exit_client_id,
-                    reduce_only=True,
-                )
-            except (ExchangeNetworkError, ExchangeTimeout):
-                try:
-                    ack = await client.query_order(symbol=position.symbol, client_order_id=exit_client_id)
-                except (BinanceAPIError, ExchangeNetworkError, ExchangeTimeout):
+            live = _matching_live_position(
+                await client.positions(symbol=position.symbol), position.symbol, position.position_side,
+            )
+            if live is None:
+                reason, exit_price, exit_exchange_id = await _resolve_exit_reason(client, position)
+                if exit_exchange_id is None:
                     return False
-            exit_exchange_id = ack.order_id
-            if D(ack.avg_price) > 0:
-                exit_price = D(ack.avg_price)
-            # A market exit can come back merely ACKNOWLEDGED. Never book a
-            # close (or PnL at the entry price) until the exchange confirms a
-            # fill; if it stays unfilled, leave the position open for the
-            # next patrol / reconciliation cycle instead of inventing a fill.
-            if str(ack.status).upper() != "FILLED":
-                try:
-                    ack = await client.query_order(
-                        symbol=position.symbol,
-                        order_id=ack.order_id,
-                        client_order_id=ack.client_order_id,
-                    )
-                    if D(ack.avg_price) > 0:
-                        exit_price = D(ack.avg_price)
-                    exit_exchange_id = ack.order_id or exit_exchange_id
-                except (BinanceAPIError, ExchangeNetworkError, ExchangeTimeout):
-                    logger.warning("exit fill confirm failed for %s", position.id)
-                if str(ack.status).upper() != "FILLED" and D(ack.executed_qty) <= 0:
-                    return False
-            # Partial exit: only the executed portion leaves the exchange.
-            # The remainder must stay OPEN and managed (audit BUG-05).
-            executed_qty = min(D(ack.executed_qty), D(position.quantity))
-            if executed_qty <= 0 or D(ack.avg_price) <= 0:
-                return False
-            order_state = from_exchange_status(ack.status, fallback=OrderState.UNKNOWN)
-            full_close = executed_qty >= D(position.quantity)
-            if not full_close:
+                realized, fee = await _recent_trades(client, position.symbol, exit_exchange_id)
                 async with session_factory() as db:
-                    fresh = await db.get(LivePosition, position.id)
-                    if fresh is None or fresh.status != "OPEN":
+                    fresh = await db.get(LivePosition, position.id, with_for_update=True)
+                    if fresh is None or fresh.status != "OPEN" or fresh.exit_order_id is not None:
                         return False
-                    order = Order(
-                        client_order_id=ack.client_order_id or exit_client_id,
-                        exchange_order_id=ack.order_id,
-                        intent_id=position.intent_id,
-                        risk_decision_id=None,
-                        symbol=position.symbol,
-                        side=_exit_side(position.position_side),
-                        position_side=position.position_side,
-                        order_type="MARKET",
-                        purpose="EXIT",
-                        reduce_only=True,
-                        quantity=requested_qty,
-                        price=exit_price,
-                        filled_quantity=executed_qty,
-                        avg_fill_price=exit_price,
-                        status=order_state.value,
-                        time_in_force="GTC",
-                        mode=mode,
-                        submit_attempts=1,
-                        last_exchange_response={"raw": ack.raw, "partial": True},
-                        submitted_at=utcnow(),
-                        terminal_at=utcnow() if order_state in TERMINAL_STATES else None,
-                        user_id=user_id,
+                    await _cancel_exit_protection(client, fresh, exit_exchange_id)
+                    pnl = await _record_live_close(
+                        db, fresh, reason=reason, exit_price=exit_price, realized=realized, exit_fee=fee,
                     )
-                    db.add(order)
-                    await db.flush()
-                    db.add(OrderEvent(
-                        order_id=order.id, event_type="EXIT_PARTIAL",
-                        from_status="SUBMITTED", to_status=order.status,
-                        payload={"reason": reason},
-                    ))
-                    part_realized, part_fee = await _recent_trades(
-                        client, position.symbol, ack.order_id
-                    )
-                    gross_part = (
-                        (exit_price - D(fresh.entry_price)) * executed_qty
-                        if fresh.position_side == "LONG"
-                        else (D(fresh.entry_price) - exit_price) * executed_qty
-                    )
-                    part_pnl = (
-                        part_realized - part_fee
-                        if part_realized is not None
-                        else gross_part - part_fee
-                    )
-                    db.add(
-                        Fill(
-                            order_id=order.id,
-                            exchange_trade_id=f"live-exit-{ack.order_id or order.id}"[:64],
-                            symbol=fresh.symbol,
-                            side=_exit_side(fresh.position_side),
-                            price=exit_price,
-                            quantity=executed_qty,
-                            quote_quantity=executed_qty * exit_price,
-                            commission=part_fee,
-                            commission_asset="USDT",
-                            realized_pnl=part_pnl,
-                            is_maker=False,
-                            traded_at=utcnow(),
-                        )
-                    )
-                    # Keep the remainder open and re-protect it.
-                    fresh.quantity = D(fresh.quantity) - executed_qty
-                    fresh.protection_status = "UNKNOWN"
-                    await ensure_protection(client, db, fresh)
                     await db.commit()
-                logger.warning(
-                    "partial exit for %s: %s of %s filled; remainder stays open",
-                    position.id, executed_qty, position.quantity,
-                )
-                return False
-            async with session_factory() as db:
-                order = Order(
-                    client_order_id=ack.client_order_id or exit_client_id,
-                    exchange_order_id=ack.order_id,
-                    intent_id=position.intent_id,
-                    risk_decision_id=None,
-                    symbol=position.symbol,
-                    side=_exit_side(position.position_side),
-                    position_side=position.position_side,
-                    order_type="MARKET",
-                    purpose="EXIT",
-                    reduce_only=True,
-                    quantity=requested_qty,
-                    price=exit_price,
-                    filled_quantity=executed_qty,
-                    avg_fill_price=exit_price,
-                    status=order_state.value,
-                    time_in_force="GTC",
-                    mode=mode,
-                    submit_attempts=1,
-                    last_exchange_response={"raw": ack.raw},
-                    submitted_at=utcnow(),
-                    terminal_at=utcnow() if order_state in TERMINAL_STATES else None,
-                    user_id=user_id,
-                )
-                db.add(order)
-                await db.flush()
-                exit_order_pk = order.id
-                db.add(
-                    OrderEvent(
-                        order_id=order.id,
-                        event_type="EXIT_FILLED",
-                        from_status="SUBMITTED",
-                        to_status=order.status,
-                        payload={"reason": reason, "raw": ack.raw},
+            else:
+                order = await _claim_live_exit(session_factory, position.id, live.abs_quantity, reason)
+                if order is None:
+                    return False
+                ack = None
+                rejected_code = None
+                try:
+                    ack = await _with_position_side_fallback(
+                        client.new_order, order.position_side, symbol=order.symbol, side=order.side,
+                        order_type=order.order_type, quantity=order.quantity,
+                        client_order_id=order.client_order_id, reduce_only=True,
                     )
+                except BinanceAPIError as exc:
+                    if not exc.retryable:
+                        rejected_code = exc.code
+                except (ExchangeNetworkError, ExchangeTimeout):
+                    pass
+                if rejected_code is None and (ack is None or ack.status != "FILLED"):
+                    if ack is not None and _matches_exit_order(order, ack):
+                        order.exchange_order_id = ack.order_id
+                    confirmed = await _query_live_exit(client, order)
+                    if confirmed is not None and _matches_exit_order(order, confirmed) and (
+                        ack is None or not _matches_exit_order(order, ack) or confirmed.executed_qty >= ack.executed_qty
+                    ):
+                        ack = confirmed
+                pnl = await _apply_live_exit(
+                    session_factory, client, position.id, order.id, ack, reason, rejected_code=rejected_code,
                 )
-                await db.commit()
-            realized, exit_fee = await _recent_trades(client, position.symbol, exit_exchange_id)
 
-        for protective_id in (position.sl_order_id, position.tp_order_id):
-            if protective_id and protective_id != exit_exchange_id:
-                with contextlib.suppress(BinanceAPIError, ExchangeNetworkError, ExchangeTimeout):
-                    await client.cancel_order(symbol=position.symbol, order_id=protective_id)
-
-        async with session_factory() as db:
-            fresh = await db.get(LivePosition, position.id)
-            if fresh is None or fresh.status != "OPEN":
-                return False
-            fresh.status = "CLOSED"
-            fresh.exit_reason = reason[:16]
-            fresh.closed_at = utcnow()
-            fresh.exit_order_id = exit_order_pk
-            fresh.protection_status = "CLOSED"
-
-            intent = (
-                await db.get(TradeIntent, fresh.intent_id) if fresh.intent_id else None
-            )
-            entry_fee = D0
-            if fresh.entry_order_id:
-                entry_fill = await db.scalar(
-                    select(Fill).where(Fill.order_id == fresh.entry_order_id).limit(1)
-                )
-                if entry_fill is not None:
-                    entry_fee = D(entry_fill.commission)
-            gross = (
-                (exit_price - D(fresh.entry_price)) * D(fresh.quantity)
-                if fresh.position_side == "LONG"
-                else (D(fresh.entry_price) - exit_price) * D(fresh.quantity)
-            )
-            pnl = (
-                (realized - exit_fee - entry_fee)
-                if realized is not None
-                else (gross - exit_fee - entry_fee)
-            )
-            r_multiple: Decimal | None = None
-            if fresh.stop_loss:
-                risk = abs(D(fresh.entry_price) - D(fresh.stop_loss)) * D(fresh.quantity)
-                if risk > 0:
-                    r_multiple = pnl / risk
-            regime = None
-            if intent is not None and intent.run_id is not None:
-                msg = await db.scalar(
-                    select(AgentMessage).where(
-                        AgentMessage.run_id == intent.run_id,
-                        AgentMessage.agent_name == "market_regime",
-                        AgentMessage.status == "OK",
-                    ).limit(1)
-                )
-                if msg is not None:
-                    regime = str((msg.structured or {}).get("regime") or "")[:32] or None
-
-            db.add(
-                TradeOutcome(
-                    user_id=user_id,
-                    intent_id=fresh.intent_id,
-                    run_id=intent.run_id if intent else None,
-                    strategy_id=intent.strategy_id if intent else None,
-                    symbol=fresh.symbol,
-                    position_side=fresh.position_side,
-                    quantity=D(fresh.quantity),
-                    entry_price=D(fresh.entry_price),
-                    exit_price=exit_price,
-                    pnl_usd=pnl,
-                    fee_usd=entry_fee + exit_fee,
-                    r_multiple=r_multiple,
-                    holding_minutes=D(
-                        str((utcnow() - fresh.opened_at).total_seconds() / 60)
-                    ),
-                    regime=regime,
-                    confidence=intent.confidence if intent else None,
-                    exit_reason=reason[:16],
-                    opened_at=fresh.opened_at,
-                    closed_at=utcnow(),
-                )
-            )
-            if exit_order_pk is not None:
-                db.add(
-                    Fill(
-                        order_id=exit_order_pk,
-                        exchange_trade_id=f"live-exit-{exit_exchange_id or exit_order_pk}"[:64],
-                        symbol=fresh.symbol,
-                        side=_exit_side(fresh.position_side),
-                        price=exit_price,
-                        quantity=D(fresh.quantity),
-                        quote_quantity=D(fresh.quantity) * exit_price,
-                        commission=exit_fee,
-                        commission_asset="USDT",
-                        realized_pnl=pnl,
-                        is_maker=False,
-                        traded_at=utcnow(),
-                    )
-                )
-            await db.commit()
-
+        if pnl is None:
+            return False
         await notify(
             session_factory,
-            user_id=user_id,
+            user_id=position.user_id,
             title=f"AI 已平仓 {position.symbol}（{reason}）",
-            body=f"盈亏 {pnl:.2f} USDT，持仓 {position.quantity}",
+            body=f"盈亏 {pnl:.2f} USDT",
             kind="trade",
             level="INFO" if pnl >= 0 else "WARNING",
-            data={"position_id": str(position.id), "pnl": str(pnl), "mode": mode},
+            data={"position_id": str(position.id), "pnl": str(pnl), "mode": position.mode},
         )
         await publish_event(
             "order",
-            {
-                "event": "position_closed",
-                "symbol": position.symbol,
-                "mode": mode,
-                "reason": reason,
-                "pnl": str(pnl),
-            },
+            {"event": "position_closed", "symbol": position.symbol, "mode": position.mode,
+             "reason": reason, "pnl": str(pnl)},
             symbol=position.symbol,
         )
         return True
@@ -943,6 +941,7 @@ async def _sync_user_mode(
             user_id=user_id, mode=mode, owned_client=owned_client,
         )
         info = await client.account_info()
+        snapshot_started = utcnow()
         open_positions = [p for p in await client.positions() if p.is_open]
 
         async with session_factory() as db:
@@ -1001,9 +1000,6 @@ async def _sync_user_mode(
                 )
             )
 
-            positions_by_symbol = {
-                (p.symbol, str(p.position_side).upper()): p for p in open_positions
-            }
             orders_by_symbol: dict[str, list[OrderAck]] = {}
             for pos in open_positions:
                 if pos.symbol not in orders_by_symbol:
@@ -1047,14 +1043,20 @@ async def _sync_user_mode(
                         LivePosition.user_id == user_id,
                         LivePosition.mode == mode,
                         LivePosition.status == "OPEN",
-                    )
+                    ).order_by(LivePosition.id).with_for_update()
                 )
             ).scalars().all()
+            recently_closed = set(await db.scalars(
+                select(OrderEvent.payload["position_id"].as_string()).join(Order).where(
+                    Order.user_id == user_id, Order.mode == mode,
+                    OrderEvent.event_type == "EXIT_FILL_ACCOUNTED", OrderEvent.created_at >= snapshot_started,
+                )
+            ))
 
             for position in live_rows:
-                exchange_pos = positions_by_symbol.get(
-                    (position.symbol, position.position_side)
-                ) or positions_by_symbol.get((position.symbol, "BOTH"))
+                if position.exit_order_id is not None or str(position.id) in recently_closed:
+                    continue
+                exchange_pos = _matching_live_position(open_positions, position.symbol, position.position_side)
                 if exchange_pos is None:
                     continue
                 if exchange_pos.position_side not in (position.position_side, "BOTH"):
@@ -1078,26 +1080,19 @@ async def _sync_user_mode(
                     )
                 )
             ).scalars().all()
-            live_ids = [(p.id, p.symbol, p.position_side) for p in live_rows]
+            live_ids = [(p.id, p.symbol, p.position_side, p.exit_order_id is not None) for p in live_rows]
 
-        for position_id, symbol, position_side in live_ids:
+        for position_id, symbol, position_side, pending_exit in live_ids:
+            if pending_exit:
+                await close_live_position(session_factory, settings, position_id, recover_only=True)
+                continue
             try:
                 exchange_positions = await client.positions(symbol=symbol)
             except (BinanceAPIError, ExchangeNetworkError, ExchangeTimeout):
                 continue
             # Hedge mode: match the position side too, never just the symbol —
             # LONG and SHORT on one symbol are independent positions.
-            live = next(
-                (
-                    p
-                    for p in exchange_positions
-                    if p.symbol == symbol
-                    and p.quantity != D0
-                    and str(p.position_side).upper()
-                    in (position_side, "BOTH")
-                ),
-                None,
-            )
+            live = _matching_live_position(exchange_positions, symbol, position_side)
             if live is None:
                 await close_live_position(
                     session_factory, settings, position_id, reason="SYNC"
@@ -1225,10 +1220,16 @@ async def _apply_order_update(
     if update.avg_price and update.avg_price > 0:
         order.avg_fill_price = update.avg_price
 
+    managed_exit = order.purpose == "EXIT" and await db.scalar(
+        select(select(OrderEvent.id).where(
+            OrderEvent.order_id == order.id, OrderEvent.event_type == "EXIT_REQUEST",
+        ).exists())
+    )
     # ORDER_TRADE_UPDATE carries the incremental last fill and Binance trade ID.
-    # Persist each trade exactly once; cumulative quantity alone is not a fill.
+    # A managed exit books fills together with its position from REST evidence.
     if (
-        update.execution_type == "TRADE"
+        not managed_exit
+        and update.execution_type == "TRADE"
         and update.trade_id
         and update.last_filled_qty > 0
         and update.last_price > 0

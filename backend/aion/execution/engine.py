@@ -446,7 +446,10 @@ class ExecutionEngine:
             OrderState.ACKNOWLEDGED, OrderState.PARTIALLY_FILLED,
         }
         pending = _pending_amendments().where(OrderEvent.order_id == Order.id).correlate(Order).exists()
-        active = Order.status.in_(tuple(recoverable))
+        managed_exit = select(OrderEvent.id).where(
+            OrderEvent.order_id == Order.id, OrderEvent.event_type == "EXIT_REQUEST",
+        ).correlate(Order).exists()
+        active = and_(Order.status.in_(tuple(recoverable)), ~managed_exit)
         eligible = or_(active, pending) if owned_client else and_(active, ~pending)
         async with self._session_factory() as session:
             ids = (await session.scalars(select(Order.id).where(

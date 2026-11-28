@@ -652,11 +652,15 @@ async def test_close_api_keeps_protection_unless_exit_is_confirmed(
             executed_qty={"filled": D("0.01"), "partial": D("0.004")}.get(result, D("0")),
         )
 
+    finish_partial = False
+
     async def query_order(**kwargs):
         if result == "partial" and kwargs.get("order_id") == "exit-1":
             return OrderAck(
                 symbol="BTCUSDT", side="SELL", order_type="MARKET", order_id="exit-1",
-                status="PARTIALLY_FILLED", avg_price=D("20010"), executed_qty=D("0.004"),
+                status="FILLED" if finish_partial else "PARTIALLY_FILLED",
+                avg_price=D("20016") if finish_partial else D("20010"),
+                executed_qty=D("0.010") if finish_partial else D("0.004"),
             )
         return broker._default_ack()
 
@@ -712,11 +716,106 @@ async def test_close_api_keeps_protection_unless_exit_is_confirmed(
         assert exit_order.status == "PARTIALLY_FILLED"
         assert exit_order.quantity == D("0.01") and exit_order.filled_quantity == D("0.004")
         assert outcomes == []
+        url = f"/api/v1/autopilot/positions/{position.id}/close"
+        assert (await client.post(url, headers=auth_headers)).status_code == 503
+        await db_session.refresh(position)
+        assert position.quantity == D("0.006") and operations == ["submit"]
+        finish_partial = True
+        assert (await client.post(url, headers=auth_headers)).status_code == 200
+        await db_session.refresh(position)
+        assert position.status == "CLOSED" and operations == ["submit", "stop-1", "take-1"]
+        fills = list(await db_session.scalars(select(Fill).where(Fill.order_id == exit_order.id)
+                                            .order_by(Fill.traded_at)))
+        assert [(fill.quantity, fill.price) for fill in fills] == [
+            (D("0.004"), D("20010")), (D("0.006"), D("20020")),
+        ]
     else:
         assert response.status_code == 503
         assert operations == (["submit"] if result == "unconfirmed" else [])
         assert position.status == "OPEN" and position.protection_status == "ACTIVE"
         assert outcomes == []
+
+
+@pytest.mark.asyncio(loop_scope="session")
+async def test_account_sync_recovers_exit_after_process_stops(settings, trader_user, db_session, monkeypatch):
+    from aion.core.db import get_sessionmaker
+    from aion.models.base import utcnow
+    from aion.services import live_trading
+
+    factory = get_sessionmaker()
+    position = LivePosition(
+        user_id=trader_user.id, mode="TESTNET", symbol="BTCUSDT", position_side="LONG",
+        quantity=D("0.01"), entry_price=D("20000"), sl_order_id="original-stop",
+    )
+    db_session.add(position)
+    await db_session.commit()
+    position_id = position.id
+    sent = []
+    canceled = []
+
+    async def positions(**kwargs):
+        if sent:
+            return []
+        return [SimpleNamespace(symbol="BTCUSDT", position_side="BOTH", quantity=D("0.01"), abs_quantity=D("0.01"))]
+
+    async def submit(**kwargs):
+        sent.append(kwargs["client_order_id"])
+        async with factory() as verify:
+            persisted = await verify.get(LivePosition, position_id)
+            order = await verify.get(Order, persisted.exit_order_id)
+            assert order.client_order_id == sent[-1] and order.status == "SUBMITTED"
+        raise asyncio.CancelledError
+
+    async def query(**kwargs):
+        assert kwargs["client_order_id"] == sent[0]
+        return OrderAck(
+            symbol="BTCUSDT", side="SELL", order_type="MARKET", client_order_id=sent[0],
+            order_id="filled-exit", status="FILLED", orig_qty=D("0.01"),
+            executed_qty=D("0.01"), avg_price=D("20010"),
+        )
+
+    async def cancel(**kwargs):
+        canceled.append(kwargs["order_id"])
+
+    async def account_info():
+        return SimpleNamespace(
+            total_margin_balance=D("100"), total_wallet_balance=D("100"), total_unrealized_pnl=D(0),
+            available_balance=D("100"), total_initial_margin=D(0), total_maint_margin=D(0), can_trade=True,
+        )
+
+    async def empty(**kwargs):
+        return []
+
+    async def close():
+        pass
+
+    async def resolve(*args, **kwargs):
+        return SimpleNamespace(
+            positions=positions, new_order=submit, query_order=query, cancel_order=cancel,
+            account_info=account_info, open_orders=empty, user_trades=empty, aclose=close,
+        )
+
+    monkeypatch.setattr(live_trading, "resolve_live_client", resolve)
+    with pytest.raises(asyncio.CancelledError):
+        await live_trading.close_live_position(factory, settings, position_id)
+    update = SimpleNamespace(
+        client_order_id=sent[0], order_id="filled-exit", status="FILLED", cum_filled_qty=D("0.01"),
+        avg_price=D("20010"), execution_type="TRADE", trade_id="verified", last_filled_qty=D("0.01"),
+        last_price=D("20010"), trade_time=utcnow(), symbol="BTCUSDT", commission=D(0),
+        realized_pnl=D("0.1"), commission_asset="USDT", is_maker=False,
+    )
+    async with factory() as streamed:
+        assert await live_trading._apply_order_update(streamed, trader_user.id, "TESTNET", update)
+        assert not list(await streamed.scalars(select(Fill)))
+
+    await live_trading._sync_user_mode(factory, settings, trader_user.id, "TESTNET")
+    await live_trading._sync_user_mode(factory, settings, trader_user.id, "TESTNET")
+    await db_session.refresh(position)
+    fills = list(await db_session.scalars(select(Fill).where(Fill.order_id == position.exit_order_id)))
+    outcomes = list(await db_session.scalars(select(TradeOutcome).where(TradeOutcome.user_id == trader_user.id)))
+    assert position.status == "CLOSED" and len(sent) == 1 and canceled == ["original-stop"]
+    assert len(fills) == len(outcomes) == 1 and fills[0].quantity == D("0.01")
+    assert outcomes[0].exit_reason == "MANUAL" and outcomes[0].exit_price == D("20010")
 
 
 @pytest.mark.asyncio(loop_scope="session")
