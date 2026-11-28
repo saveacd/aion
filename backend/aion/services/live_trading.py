@@ -198,6 +198,57 @@ async def _with_position_side_fallback(call: Any, position_side: str, **kwargs: 
     raise last  # type: ignore[misc]
 
 
+@dataclass(frozen=True, slots=True)
+class AgentProtectionRequest:
+    run_id: uuid.UUID
+    settings: Settings
+    repair: bool
+
+
+async def _agent_protection_risk(
+    db: AsyncSession, position: LivePosition, request: AgentProtectionRequest,
+) -> RiskDecision:
+    run = await db.get(AgentRun, request.run_id, with_for_update=True)
+    if (
+        run is None or run.user_id != position.user_id or run.mode != position.mode
+        or run.symbol != position.symbol or run.trigger != "autopilot"
+    ):
+        raise AppError(ErrorCode.NOT_FOUND, "Position not found.")
+    key = f"agent-protection-{run.id}"
+    intent = await db.scalar(select(TradeIntent).where(TradeIntent.intent_key == key))
+    position_ref = f"position:{position.id}"
+    if intent is None:
+        intent = TradeIntent(
+            intent_key=key, run_id=run.id, user_id=position.user_id, mode=position.mode,
+            symbol=position.symbol, side=_exit_side(position.position_side), position_side=position.position_side,
+            intent_type="REDUCE", order_type="STOP_MARKET", quantity=position.quantity, entry_price=position.entry_price,
+            evidence_refs=[position_ref], expires_at=utcnow() + dt.timedelta(minutes=5),
+        )
+        db.add(intent)
+        await db.flush()
+        decision = await evaluate_exit_intent(db, request.settings, intent)
+        run.intent_id = intent.id
+        intent.status = "APPROVED" if decision.approved else "REJECTED"
+        if not decision.approved:
+            intent.rejection_code = decision.reason_codes[0]
+            intent.rejection_detail = {"reason_codes": decision.reason_codes}
+            await db.commit()
+    else:
+        if intent.evidence_refs != [position_ref]:
+            raise AppError(ErrorCode.CONFLICT, "Protection request belongs to another position.")
+        if intent.status != "REJECTED" and intent.expires_at <= utcnow():
+            raise AppError(
+                ErrorCode.CONFLICT, "Protection request expired.", details={"reason_codes": ["INTENT_EXPIRED"]},
+            )
+        decision = await db.scalar(select(RiskDecision).where(RiskDecision.intent_id == intent.id))
+    if decision is None or not decision.approved:
+        raise AppError(
+            ErrorCode.RISK_REJECTED, "Protection risk decision refused.",
+            details={"reason_codes": decision.reason_codes if decision is not None else ["RISK_DECISION_UNAVAILABLE"]},
+        )
+    return decision
+
+
 async def _pending_protection(
     db: AsyncSession, position: LivePosition, label: str,
 ) -> tuple[Order, str | None] | None:
@@ -229,7 +280,7 @@ async def _query_protection(
 
 async def _confirm_protection(
     db: AsyncSession, position: LivePosition, order: Order, ack: OrderAck | None,
-    *, rejected: int | None = None,
+    *, rejected: int | str | None = None,
 ) -> OrderState | None:
     await db.refresh(order, with_for_update=True)
     previous = OrderState(order.status)
@@ -269,11 +320,28 @@ async def _confirm_protection(
 
 async def _submit_protection(
     client: BinanceFuturesClient, db: AsyncSession, position: LivePosition, *,
-    order_type: str, trigger_price: Decimal, label: str,
+    order_type: str, trigger_price: Decimal, label: str, agent_request: AgentProtectionRequest | None = None,
 ) -> tuple[Order, OrderState | None]:
+    decision = None
+    if agent_request is not None:
+        blocked = await agent_mutation_block(
+            db, agent_request.settings, user_id=position.user_id, mode=position.mode, symbol=position.symbol,
+        )
+        if blocked:
+            raise AppError(ErrorCode.SAFETY_LOCK, "Agent protection blocked.", details={"reason_codes": [blocked]})
+        live = _matching_live_position(
+            await client.positions(symbol=position.symbol), position.symbol, position.position_side,
+        )
+        if live is None or D(live.abs_quantity) != D(position.quantity):
+            raise AppError(
+                ErrorCode.CONFLICT, "Managed position differs from the exchange.",
+                details={"reason_codes": ["POSITION_RECONCILIATION_REQUIRED"]},
+            )
+        decision = await _agent_protection_risk(db, position, agent_request)
     order = Order(
         client_order_id=f"aion-{label}-{position.id.hex[:20]}-{uuid.uuid4().hex[:6]}",
-        user_id=position.user_id, mode=position.mode, intent_id=position.intent_id,
+        user_id=position.user_id, mode=position.mode, intent_id=decision.intent_id if decision else position.intent_id,
+        risk_decision_id=decision.id if decision else None,
         symbol=position.symbol, side=_exit_side(position.position_side), position_side=position.position_side,
         order_type=order_type, purpose="PROTECTIVE", reduce_only=True,
         quantity=D0, stop_price=trigger_price, trigger_direction="CONTRACT_PRICE",
@@ -281,9 +349,12 @@ async def _submit_protection(
     )
     db.add(order)
     await db.flush()
+    payload = {"position_id": str(position.id), "label": label, "transport": "algo"}
+    if agent_request is not None:
+        payload["run_id"] = str(agent_request.run_id)
     db.add(OrderEvent(
         order_id=order.id, event_type="PROTECTION_REQUEST", to_status=order.status,
-        payload={"position_id": str(position.id), "label": label, "transport": "algo"},
+        payload=payload,
     ))
     position.protection_status = "UNKNOWN"
     position.last_error = "保护单待交易所确认。"
@@ -297,6 +368,12 @@ async def _submit_protection(
     if resolved is not None:
         await db.refresh(order)
         return order, OrderState(resolved)
+    if agent_request is not None:
+        blocked = await agent_mutation_block(
+            db, agent_request.settings, user_id=position.user_id, mode=position.mode, symbol=position.symbol,
+        )
+        if blocked:
+            return order, await _confirm_protection(db, position, order, None, rejected=blocked)
 
     ack = None
     try:
@@ -367,22 +444,35 @@ async def _verify_stored_protection(
 async def ensure_protection(
     client: BinanceFuturesClient, session_factory: async_sessionmaker[AsyncSession],
     position_id: uuid.UUID, *, already_locked: bool = False, recover_only: bool = False,
-) -> None:
+    agent_request: AgentProtectionRequest | None = None,
+) -> bool:
     """Verify or restore protection with the same position lock as managed exits."""
     lock = contextlib.nullcontext(True) if already_locked else distributed_lock(f"live-exit:{position_id}", wait_seconds=0)
     async with lock as acquired:
         if not acquired:
-            return
+            return False
         async with session_factory() as db:
             position = await db.get(LivePosition, position_id, with_for_update=True)
             if position is None or position.status != "OPEN":
-                return
-            await _ensure_protection_in_session(client, db, position, recover_only=recover_only)
+                return False
+            if agent_request is not None:
+                blocked = await agent_mutation_block(
+                    db, agent_request.settings, user_id=position.user_id, mode=position.mode, symbol=position.symbol,
+                )
+                if blocked:
+                    raise AppError(ErrorCode.SAFETY_LOCK, "Agent protection blocked.", details={"reason_codes": [blocked]})
+                if agent_request.repair and position.exit_order_id is not None:
+                    raise AppError(
+                        ErrorCode.CONFLICT, "A managed exit is pending.", details={"reason_codes": ["EXIT_IN_PROGRESS"]},
+                    )
+            await _ensure_protection_in_session(client, db, position, recover_only=recover_only, agent_request=agent_request)
             await db.commit()
+            return True
 
 
 async def _ensure_protection_in_session(
     client: BinanceFuturesClient, db: AsyncSession, position: LivePosition, *, recover_only: bool,
+    agent_request: AgentProtectionRequest | None,
 ) -> None:
     if position.stop_loss is None and position.take_profit is None:
         if not recover_only:
@@ -461,8 +551,19 @@ async def _ensure_protection_in_session(
             invalid.append(label)
             continue
         else:
+            if agent_request is not None:
+                if not agent_request.repair:
+                    continue
+                prior = await db.scalar(select(OrderEvent.id).where(
+                    OrderEvent.event_type == "PROTECTION_REQUEST",
+                    OrderEvent.payload["run_id"].as_string() == str(agent_request.run_id),
+                    OrderEvent.payload["label"].as_string() == label,
+                ).limit(1))
+                if prior is not None:
+                    continue
             order, state = await _submit_protection(
                 client, db, position, order_type=placement_type, trigger_price=price, label=label,
+                agent_request=agent_request,
             )
             if state is None:
                 pending.append(label)

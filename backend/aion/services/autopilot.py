@@ -48,7 +48,7 @@ from aion.models import (
 )
 from aion.models.base import utcnow
 from aion.risk.service import evaluate_intent
-from aion.schemas.trading import AmendOrderAction, ClosePositionAction
+from aion.schemas.trading import AmendOrderAction, ClosePositionAction, ManageProtectiveOrdersAction
 from aion.services.agent_service import resolve_provider_config, run_analysis
 from aion.services.learning import close_due_positions_and_record, maybe_distill_lessons
 from aion.services.live_trading import LIVE_MODES, agent_controls_block
@@ -59,6 +59,7 @@ from aion.services.trading_tools import (
     cancel_agent_order,
     close_agent_position,
     has_working_agent_entry,
+    manage_agent_protection,
     place_order,
 )
 
@@ -608,6 +609,10 @@ async def _analyze_symbol(
                 )
             elif isinstance(result.order_action, ClosePositionAction):
                 feedback = await close_agent_position(
+                    session_factory, settings, user_id=user_id, run_id=run_id, action=result.order_action,
+                )
+            elif isinstance(result.order_action, ManageProtectiveOrdersAction):
+                feedback = await manage_agent_protection(
                     session_factory, settings, user_id=user_id, run_id=run_id, action=result.order_action,
                 )
             else:

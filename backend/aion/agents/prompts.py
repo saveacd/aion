@@ -76,6 +76,9 @@ CHIEF_DECISION_PROMPT = f"""
 - trading_tools.actions 包含 close_position 时，可提交 NO_TRADE 与独立的 order_action，
   给出 name=close_position、managed_positions 中的本地 position_id 和拟平仓的 percentage（1–100）。
   100 表示平掉剩余托管仓位，较小比例表示减仓。get_risk_state 的 last_close_position 会记录上次执行回报。
+- trading_tools.actions 包含 manage_protective_orders 时，可按 NO_TRADE 格式提出
+  order_action（name=manage_protective_orders、position_id、operation）。
+  VERIFY 核对现有保护，REPAIR 按已配置触发价补挂确认缺失的保护。上次回报见 get_risk_state.last_protection。
 - 数据不足、信号冲突或置信度不足时应倾向 NO_TRADE。
 - 你无权绕过风控，也不得声称已执行任何订单。
 - 输入中的 learning 字段是本账户过去模拟交易的真实结果统计与服务器提炼的经验教训：

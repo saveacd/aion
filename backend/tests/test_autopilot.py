@@ -877,3 +877,127 @@ async def test_reviewed_agent_exit_uses_durable_reduce_order(settings, trader_us
             factory, settings, user_id=trader_user.id, run_id=run_id, action=action.model_copy(update={"percentage": 60}),
         )
         assert changed.reason_codes == ["EXIT_REQUEST_CONFLICT"] and len(orders) == 1
+
+
+@pytest.mark.parametrize("scenario", ["verify", "repair", "pending", "revoked", "size_mismatch"])
+async def test_reviewed_agent_protection_verifies_or_repairs(settings, trader_user, monkeypatch, scenario):
+    from types import SimpleNamespace
+
+    from test_orchestrator import CHIEF_NO_TRADE, all_payloads, build
+
+    from aion.core.config import TradingMode
+    from aion.exchange.errors import ExchangeTimeout
+    from aion.exchange.orders import OrderAck
+    from aion.models.autopilot import LivePosition
+    from aion.schemas.trading import ManageProtectiveOrdersAction, TradingSnapshotQuery
+    from aion.services import agent_service, live_trading, trading_tools
+
+    factory = get_sessionmaker()
+    position = LivePosition(
+        user_id=trader_user.id, mode="TESTNET", symbol="BTCUSDT", position_side="LONG",
+        quantity=D("0.01"), entry_price=D("20000"), stop_loss=D("19000"),
+    )
+    async with factory() as db:
+        db.add_all([position, AutopilotConfig(
+            user_id=trader_user.id, enabled=True, auto_execute=True, execution_mode="TESTNET",
+            symbols=["BTCUSDT"], live_authorized_at=utcnow(),
+        )])
+        await db.commit()
+    action = ManageProtectiveOrdersAction(
+        name="manage_protective_orders", position_id=position.id, operation="VERIFY" if scenario == "verify" else "REPAIR",
+    )
+    payloads = all_payloads()
+    payloads["chief_decision"] = {
+        **CHIEF_NO_TRADE, "reason": "check stop protection", "order_action": action.model_dump(mode="json"),
+    }
+    orchestrator, gateway = build(payloads)
+    writes = []
+    evaluate = live_trading.evaluate_exit_intent
+
+    async def provider(*_):
+        return object()
+
+    async def research(_):
+        return {
+            "version": str(trader_user.id), "as_of": utcnow().isoformat(),
+            "inputs": {"interval": "15m"}, "conclusions": {},
+        }
+
+    async def inputs(*_, **__):
+        return {"managed_positions": [{"position_id": str(position.id), "side": "LONG"}]}
+
+    async def risk(*args):
+        decision = await evaluate(*args)
+        if scenario == "revoked":
+            async with factory() as db:
+                cfg = await db.get(AutopilotConfig, trader_user.id)
+                cfg.live_authorized_at = None
+                await db.commit()
+        return decision
+
+    async def empty(**_):
+        return []
+
+    async def positions(**_):
+        quantity = D("0.02") if scenario == "size_mismatch" else D("0.01")
+        return [SimpleNamespace(
+            symbol="BTCUSDT", position_side="LONG", quantity=quantity, abs_quantity=quantity,
+        )]
+
+    async def query(**_):
+        if scenario == "pending":
+            raise ExchangeTimeout("protective order unavailable")
+        return OrderAck(
+            symbol="BTCUSDT", status="NEW", side="SELL", order_type="STOP_MARKET",
+            order_id="algo:55", client_order_id=writes[0], position_side="LONG",
+            stop_price=D("19000"), close_position=True,
+        )
+
+    async def submit(**params):
+        assert params["close_position"] is True and params["stop_price"] == D("19000")
+        writes.append(params["client_order_id"])
+        return await query()
+
+    async def aclose():
+        pass
+
+    async def resolve(*_, **kwargs):
+        assert kwargs["allow_operator_fallback"] is False
+        return SimpleNamespace(
+            open_orders=empty, open_algo_orders=empty, new_order=submit, query_order=query,
+            query_algo_order=query, positions=positions, aclose=aclose,
+        )
+
+    monkeypatch.setattr("aion.services.autopilot.resolve_provider_config", provider)
+    monkeypatch.setattr("aion.services.autopilot.read_research", research)
+    monkeypatch.setattr(agent_service, "build_inputs", inputs)
+    monkeypatch.setattr(agent_service, "build_orchestrator", lambda *_: orchestrator)
+    monkeypatch.setattr(live_trading, "evaluate_exit_intent", risk)
+    monkeypatch.setattr(trading_tools, "resolve_live_client", resolve)
+    await run_user_cycle(factory, settings, trader_user.id)
+    async with factory() as db:
+        risk_state = await trading_tools.read_agent_trading_tools(
+            db, settings, user_id=trader_user.id, mode=TradingMode.TESTNET, symbol="BTCUSDT",
+            queries=[TradingSnapshotQuery(name="get_risk_state")],
+        )
+        decision = await db.scalar(select(RiskDecision).where(RiskDecision.user_id == trader_user.id))
+    report = risk_state[0]["data"]["last_protection"]
+    assert gateway.calls == ["chief_decision", "adversarial_review"]
+    assert report["outcome"] == {"verify": "INCOMPLETE", "repair": "ACTIVE", "pending": "PENDING"}.get(scenario, "REJECTED")
+    assert len(writes) == int(scenario in {"repair", "pending"})
+    assert (decision is not None and decision.approved) == (scenario not in {"verify", "size_mismatch"})
+    if scenario == "repair":
+        assert report["stop_loss_order_id"] == "algo:55"
+    if scenario == "revoked":
+        assert report["reason_codes"] == ["LIVE_AUTHORIZATION_REQUIRED"]
+    if scenario == "size_mismatch":
+        assert report["reason_codes"] == ["POSITION_RECONCILIATION_REQUIRED"]
+    if scenario in {"repair", "pending"}:
+        replay = await trading_tools.manage_agent_protection(
+            factory, settings, user_id=trader_user.id, run_id=uuid.UUID(report["request_id"]), action=action,
+        )
+        assert replay.outcome == report["outcome"] and len(writes) == 1
+    refused = await trading_tools.manage_agent_protection(
+        factory, settings, user_id=uuid.uuid4(), run_id=uuid.UUID(report["request_id"]), action=action,
+    )
+    assert refused.reason_codes == ["POSITION_NOT_FOUND"]

@@ -34,10 +34,12 @@ from aion.schemas.trading import (
     AgentCancelResult,
     AgentCloseResult,
     AgentOrderOut,
+    AgentProtectionResult,
     AmendOrderPreview,
     CancelOrderResult,
     ClosePositionAction,
     FillOut,
+    ManageProtectiveOrdersAction,
     OrderDetail,
     OrderEventOut,
     OrderOut,
@@ -49,8 +51,10 @@ from aion.schemas.trading import (
 from aion.services.live_trading import (
     LIVE_MODES,
     AgentExitRequest,
+    AgentProtectionRequest,
     agent_mutation_block,
     close_live_position,
+    ensure_protection,
     execute_live_entry,
     resolve_live_client,
 )
@@ -620,13 +624,14 @@ async def read_agent_trading_tools(
                 select(AgentMessage.structured).join(AgentRun).where(
                     AgentRun.user_id == user_id, AgentRun.mode == mode.value, AgentRun.symbol == symbol,
                     AgentRun.trigger == "autopilot", AgentMessage.agent_name == "trading_tools",
-                    tool.in_(("cancel_order", "amend_order", "close_position")),
+                    tool.in_(("cancel_order", "amend_order", "close_position", "manage_protective_orders")),
                 ).ext(distinct_on(tool)).order_by(tool, AgentMessage.created_at.desc(), AgentMessage.id.desc())
             )
             latest = {report["name"]: report for report in reports}
             data["last_cancel_order"] = latest.get("cancel_order")
             data["last_amend_order"] = latest.get("amend_order")
             data["last_close_position"] = latest.get("close_position")
+            data["last_protection"] = latest.get("manage_protective_orders")
         results.append({"name": query.name, "data": data, "reason_code": reason_code})
     return results
 
@@ -707,4 +712,80 @@ async def close_agent_position(
         **ids, outcome=outcome, position_status=position.status,
         remaining_position_quantity=0 if position.status == "CLOSED" else position.quantity,
         order=AgentOrderOut.model_validate(order) if order is not None else None, reason_codes=reasons,
+    )
+
+
+async def manage_agent_protection(
+    session_factory: async_sessionmaker[AsyncSession], settings: Settings, *,
+    user_id: uuid.UUID, run_id: uuid.UUID, action: ManageProtectiveOrdersAction,
+) -> AgentProtectionResult:
+    ids = {"position_id": action.position_id, "request_id": run_id}
+    async with session_factory() as db:
+        run = await db.get(AgentRun, run_id)
+        position = await db.get(LivePosition, action.position_id)
+        if (
+            run is None or position is None or run.user_id != user_id or position.user_id != user_id
+            or run.trigger != "autopilot" or position.mode not in LIVE_MODES
+            or position.mode != run.mode or position.symbol != run.symbol
+        ):
+            return AgentProtectionResult(**ids, outcome="REJECTED", reason_codes=["POSITION_NOT_FOUND"])
+        if position.status != "OPEN":
+            return AgentProtectionResult(**ids, outcome="REJECTED", reason_codes=["POSITION_CLOSED"])
+        blocked = await agent_mutation_block(db, settings, user_id=user_id, mode=run.mode, symbol=run.symbol)
+        if blocked:
+            return AgentProtectionResult(**ids, outcome="REJECTED", reason_codes=[blocked])
+        client = await resolve_live_client(db, settings, user_id, run.mode, allow_operator_fallback=False)
+    if client is None:
+        return AgentProtectionResult(**ids, outcome="REJECTED", reason_codes=["EXCHANGE_ACCOUNT_UNAVAILABLE"])
+
+    try:
+        performed = await ensure_protection(
+            client, session_factory, action.position_id,
+            agent_request=AgentProtectionRequest(run_id, settings, action.operation == "REPAIR"),
+        )
+    except AppError as exc:
+        return AgentProtectionResult(
+            **ids, outcome="REJECTED", reason_codes=exc.details.get("reason_codes", [exc.code.value]),
+        )
+    except (ExchangeError, RedisError):
+        return AgentProtectionResult(**ids, outcome="PENDING", reason_codes=["PROTECTION_CHECK_UNAVAILABLE"])
+    finally:
+        await client.aclose()
+    if not performed:
+        return AgentProtectionResult(**ids, outcome="PENDING", reason_codes=["POSITION_BUSY"])
+
+    async with session_factory() as db:
+        current = await db.get(LivePosition, action.position_id)
+        if current is None or current.status != "OPEN":
+            return AgentProtectionResult(**ids, outcome="REJECTED", reason_codes=["POSITION_CLOSED"])
+        actions = select(OrderEvent.order_id).where(
+            OrderEvent.event_type == "PROTECTION_REQUEST",
+            OrderEvent.payload["position_id"].as_string() == str(action.position_id),
+        )
+        orders = list(await db.scalars(select(Order).where(
+            Order.user_id == user_id, Order.mode == run.mode, Order.symbol == run.symbol, Order.purpose == "PROTECTIVE",
+            Order.position_side == current.position_side,
+            (Order.exchange_order_id.in_((current.sl_order_id, current.tp_order_id))) | (Order.id.in_(actions)),
+        ).order_by(Order.created_at.desc(), Order.id.desc()).limit(6)))
+        action_errors = list(await db.scalars(select(Order.error_code).join(OrderEvent).where(
+            Order.id.in_([order.id for order in orders]),
+            Order.status == OrderState.REJECTED, Order.error_code.is_not(None),
+            OrderEvent.event_type == "PROTECTION_REQUEST",
+            OrderEvent.payload["run_id"].as_string() == str(run_id),
+        )))
+    state = current.protection_status
+    if state == "ACTIVE":
+        outcome, reasons = "ACTIVE", []
+    elif state == "UNKNOWN" or any(
+        order.status in {OrderState.SUBMITTED, OrderState.UNKNOWN, OrderState.CANCEL_PENDING} for order in orders
+    ):
+        outcome, reasons = "PENDING", ["PROTECTION_UNCONFIRMED"]
+    elif action_errors:
+        outcome, reasons = "REJECTED", sorted(set(action_errors))
+    else:
+        outcome, reasons = "INCOMPLETE", ["PROTECTION_NOT_CONFIGURED" if state == "NONE" else "PROTECTION_INCOMPLETE"]
+    return AgentProtectionResult(
+        **ids, outcome=outcome, protection_status=state, stop_loss_order_id=current.sl_order_id,
+        take_profit_order_id=current.tp_order_id,
+        orders=[AgentOrderOut.model_validate(order) for order in orders], reason_codes=reasons,
     )

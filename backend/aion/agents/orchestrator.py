@@ -131,7 +131,7 @@ class Orchestrator:
 
         capabilities: dict[str, Any] = {"queries_available": read_trading_tools is not None}
         if allow_order_actions:
-            capabilities["actions"] = ["cancel_order", "amend_order", "close_position"]
+            capabilities["actions"] = ["cancel_order", "amend_order", "close_position", "manage_protective_orders"]
         if read_trading_tools is not None or allow_order_actions:
             ctx = replace(ctx, inputs={**ctx.inputs, "trading_tools": capabilities})
         reasons = await self._run_stage(("chief_decision",), ctx.with_upstream(upstream), sem, outputs)

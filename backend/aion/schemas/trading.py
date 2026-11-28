@@ -284,8 +284,15 @@ class ClosePositionAction(AionModel):
     percentage: int = Field(default=100, ge=1, le=100, strict=True)
 
 
+class ManageProtectiveOrdersAction(AionModel):
+    name: Literal["manage_protective_orders"]
+    position_id: uuid.UUID
+    operation: Literal["VERIFY", "REPAIR"] = "VERIFY"
+
+
 TradingOrderAction = Annotated[
-    CancelOrderAction | AmendOrderAction | ClosePositionAction, Field(discriminator="name")
+    CancelOrderAction | AmendOrderAction | ClosePositionAction | ManageProtectiveOrdersAction,
+    Field(discriminator="name"),
 ]
 
 
@@ -322,6 +329,18 @@ class AgentCloseResult(AionModel):
     position_status: str | None = None
     remaining_position_quantity: Qty | None = None
     order: AgentOrderOut | None = None
+    reason_codes: list[str] = Field(default_factory=list)
+
+
+class AgentProtectionResult(AionModel):
+    name: Literal["manage_protective_orders"] = "manage_protective_orders"
+    position_id: uuid.UUID
+    request_id: uuid.UUID
+    outcome: Literal["ACTIVE", "PENDING", "INCOMPLETE", "REJECTED"]
+    protection_status: str | None = None
+    stop_loss_order_id: str | None = None
+    take_profit_order_id: str | None = None
+    orders: list[AgentOrderOut] = Field(default_factory=list)
     reason_codes: list[str] = Field(default_factory=list)
 
 
