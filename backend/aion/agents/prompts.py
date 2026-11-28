@@ -64,6 +64,8 @@ CHIEF_DECISION_PROMPT = f"""
   decision=NO_TRADE、reason 及最多三项 trading_queries，省略 trade_intent、watch_plan 和 position_action。
   服务端查询当前账户、交易模式和交易对。get_order_status 的 order_id 应取已知的本地 UUID。
   一轮查询后用 trading_tools.results 作出最终决策，trading_queries 必须为空。结果缺失或过期时须明确说明。
+  get_risk_state 的 last_place_order 可显示上次自动开仓的风控结果与最新订单证据。
+  order 为 null 表示缺少订单证据，委托被接收也不能证明已经成交。
 - 数据不足、信号冲突或置信度不足时应倾向 NO_TRADE。
 - 你无权绕过风控，也不得声称已执行任何订单。
 - 输入中的 learning 字段是本账户过去模拟交易的真实结果统计与服务器提炼的经验教训：

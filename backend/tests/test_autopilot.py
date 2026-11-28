@@ -424,13 +424,18 @@ async def test_watch_plan_ignores_stale_or_expired_ticks(monkeypatch, trader_use
         assert cfg.watch_plans == []  # expired plan was dropped
 
 
-async def test_live_cycle_routes_authorized_testnet_intent_without_daily_cap(settings, trader_user, monkeypatch):
+@pytest.mark.parametrize("outcome", ["FILLED", "PARTIALLY_FILLED", "UNKNOWN", "blocked", "missing", "risk_rejected"])
+async def test_live_cycle_persists_entry_evidence_for_agent(settings, trader_user, monkeypatch, outcome):
     from types import SimpleNamespace
 
     from test_orchestrator import CHIEF_TRADE
 
     from aion.agents.schemas import TradeIntentCandidate
+    from aion.core.config import TradingMode
     from aion.core.redis import get_redis
+    from aion.models.agent import AgentRun
+    from aion.schemas.trading import TradingSnapshotQuery
+    from aion.services.trading_tools import read_agent_trading_tools
 
     factory = get_sessionmaker()
     marker = utcnow() - dt.timedelta(days=7)
@@ -455,17 +460,35 @@ async def test_live_cycle_routes_authorized_testnet_intent_without_daily_cap(set
 
     async def risk(db, intent):
         assert intent.mode == "TESTNET"
-        row = RiskDecision(intent_id=intent.id, user_id=intent.user_id, symbol=intent.symbol,
-                           mode=intent.mode, approved=True)
+        approved = outcome != "risk_rejected"
+        row = RiskDecision(
+            intent_id=intent.id, user_id=intent.user_id, symbol=intent.symbol, mode=intent.mode,
+            approved=approved, reason_codes=[] if approved else ["STOP_NEW_TRADES"],
+        )
         db.add(row)
         await db.flush()
         return row
 
     async def execute(*args, **kwargs):
+        assert outcome != "risk_rejected"
         assert kwargs["mode"] == "TESTNET"
-        assert kwargs["intent"].user_id == trader_user.id
-        assert kwargs["decision"].approved
-        return SimpleNamespace(status="FILLED")
+        intent, decision = kwargs["intent"], kwargs["decision"]
+        assert intent.user_id == trader_user.id and decision.approved
+        if outcome == "blocked":
+            raise PermissionError("revoked authorization")
+        if outcome == "missing":
+            return None
+        filled = {"FILLED": D("0.010"), "PARTIALLY_FILLED": D("0.004"), "UNKNOWN": D(0)}[outcome]
+        async with factory() as db:
+            order = Order(
+                intent_id=intent.id, risk_decision_id=decision.id, user_id=intent.user_id,
+                symbol=intent.symbol, mode=intent.mode, client_order_id=f"entry-{intent.id}",
+                side=intent.side, order_type="MARKET", quantity=D("0.010"), filled_quantity=filled,
+                status=outcome,
+            )
+            db.add(order)
+            await db.commit()
+        return order
 
     monkeypatch.setattr("aion.services.autopilot.resolve_provider_config", provider)
     monkeypatch.setattr("aion.services.autopilot.read_research", research)
@@ -475,5 +498,24 @@ async def test_live_cycle_routes_authorized_testnet_intent_without_daily_cap(set
     await run_user_cycle(factory, settings, trader_user.id)
     async with factory() as db:
         cfg = await db.get(AutopilotConfig, trader_user.id)
-        assert cfg.trades_today == 151 and cfg.live_authorized_at == marker
+        assert cfg.trades_today == (151 if outcome == "FILLED" else 150)
+        assert cfg.live_authorized_at == marker
+        run = await db.scalar(select(AgentRun).where(AgentRun.user_id == trader_user.id))
+        results = await read_agent_trading_tools(
+            db, settings, user_id=trader_user.id, mode=TradingMode.TESTNET, symbol="BTCUSDT",
+            queries=[TradingSnapshotQuery(name="get_risk_state")],
+        )
+    feedback = results[0]["data"]["last_place_order"]
+    assert feedback["intent_id"] == str(run.intent_id)
+    assert feedback["risk_decision_id"]
+    if rejection := {
+        "blocked": "EXECUTION_BLOCKED", "missing": "EXCHANGE_ACCOUNT_UNAVAILABLE", "risk_rejected": "STOP_NEW_TRADES",
+    }.get(outcome):
+        assert feedback["intent_status"] == "REJECTED"
+        assert feedback["reason_codes"] == [rejection] and feedback["order"] is None
+    else:
+        assert feedback["order"]["status"] == outcome
+        assert D(feedback["order"]["remaining_quantity"]) == {
+            "FILLED": D(0), "PARTIALLY_FILLED": D("0.006"), "UNKNOWN": D("0.010"),
+        }[outcome]
     assert await get_redis().get(f"aion:mainnet:armed:{trader_user.id}") is None

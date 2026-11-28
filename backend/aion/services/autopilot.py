@@ -654,6 +654,8 @@ async def _analyze_symbol(
         await db.flush()
         decision = await evaluate_intent(db, intent)
         intent.status = "APPROVED" if decision.approved else "REJECTED"
+        if mode in LIVE_MODES:
+            await db.execute(update(AgentRun).where(AgentRun.id == run_id).values(intent_id=intent.id))
         if not decision.approved:
             codes = [str(c) for c in (decision.reason_codes or [])]
             intent.rejection_code = codes[0] if codes else "RISK_REJECTED"
@@ -683,6 +685,7 @@ async def _analyze_symbol(
                         await exec_db.commit()
                         filled = True
         elif mode in LIVE_MODES:
+            rejected = None
             try:
                 order = await place_order(
                     session_factory, settings, user_id=user_id, mode=mode,
@@ -690,14 +693,20 @@ async def _analyze_symbol(
                 )
             except PermissionError as exc:
                 logger.warning("live execution refused: %s", exc)
-                return False
-            if order is not None and order.status == "FILLED":
+                rejected = "EXECUTION_BLOCKED"
+                order = None
+            if order is None:
+                code = rejected or "EXCHANGE_ACCOUNT_UNAVAILABLE"
+                async with session_factory() as exec_db:
+                    await exec_db.execute(
+                        update(TradeIntent).where(TradeIntent.id == intent_id, TradeIntent.status == "APPROVED")
+                        .values(status="REJECTED", rejection_code=code, rejection_detail={"reason_codes": [code]})
+                    )
+                    await exec_db.commit()
+            elif order.status == "FILLED":
                 async with session_factory() as exec_db:
                     await exec_db.execute(
                         update(TradeIntent).where(TradeIntent.id == intent_id).values(status="EXECUTED")
-                    )
-                    await exec_db.execute(
-                        update(AgentRun).where(AgentRun.id == run_id).values(intent_id=intent_id)
                     )
                     await exec_db.commit()
                 filled = True

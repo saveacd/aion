@@ -20,6 +20,7 @@ from aion.execution.engine import ExecutionEngine, ExecutionError
 from aion.execution.reconcile import LIVE_ORDER_STATUSES
 from aion.execution.state import TERMINAL_STATES, OrderState
 from aion.models.account import AccountSnapshot, PositionSnapshot, TradingControlState
+from aion.models.agent import AgentRun
 from aion.models.autopilot import LivePosition
 from aion.models.base import utcnow
 from aion.models.market import MarketSnapshot
@@ -383,6 +384,47 @@ def _agent_order(order: OrderOut) -> dict[str, Any]:
     return data
 
 
+async def _latest_agent_entry(
+    db: AsyncSession, *, user_id: uuid.UUID, mode: TradingMode, symbol: str,
+) -> dict[str, Any] | None:
+    intent = await db.scalar(
+        select(TradeIntent).join(AgentRun, AgentRun.id == TradeIntent.run_id).where(
+            TradeIntent.user_id == user_id, TradeIntent.mode == mode.value, TradeIntent.symbol == symbol,
+            TradeIntent.intent_type == "ENTRY", AgentRun.user_id == user_id, AgentRun.trigger == "autopilot",
+            AgentRun.mode == mode.value, AgentRun.symbol == symbol,
+        ).order_by(TradeIntent.created_at.desc(), TradeIntent.id.desc()).limit(1)
+    )
+    if intent is None:
+        return None
+
+    order = await db.scalar(
+        select(Order).where(
+            Order.intent_id == intent.id, Order.user_id == user_id, Order.mode == mode.value,
+            Order.symbol == symbol, Order.purpose == "ENTRY",
+        ).order_by(Order.submit_attempts.desc(), Order.created_at.desc(), Order.id.desc()).limit(1)
+    )
+    decision_query = select(RiskDecision).where(
+        RiskDecision.intent_id == intent.id, RiskDecision.user_id == user_id,
+        RiskDecision.mode == mode.value, RiskDecision.symbol == symbol,
+    )
+    if order is not None and order.risk_decision_id is not None:
+        decision_query = decision_query.where(RiskDecision.id == order.risk_decision_id)
+    decision = await db.scalar(decision_query.order_by(RiskDecision.decided_at.desc(), RiskDecision.id.desc()).limit(1))
+    reason_codes = [str(code) for code in decision.reason_codes] if decision is not None and not decision.approved else []
+    if intent.rejection_code and intent.rejection_code not in reason_codes:
+        reason_codes.append(intent.rejection_code)
+    if order is not None and order.error_code and order.error_code not in reason_codes:
+        reason_codes.append(order.error_code)
+    return {
+        "name": "place_order",
+        "intent_id": str(intent.id),
+        "risk_decision_id": str(decision.id) if decision is not None else None,
+        "intent_status": intent.status,
+        "order": _agent_order(OrderOut.model_validate(order)) if order is not None else None,
+        "reason_codes": reason_codes,
+    }
+
+
 async def read_agent_trading_tools(
     db: AsyncSession, settings: Settings, *, user_id: uuid.UUID, mode: TradingMode, symbol: str,
     queries: Sequence[TradingReadQuery],
@@ -440,6 +482,7 @@ async def read_agent_trading_tools(
         elif query.name == "get_risk_state":
             state = await get_risk_state(db, settings, user_id=user_id, mode=mode)
             data = state.model_dump(mode="json")
+            data["last_place_order"] = await _latest_agent_entry(db, user_id=user_id, mode=mode, symbol=symbol)
         results.append({"name": query.name, "data": data, "reason_code": reason_code})
     return results
 
