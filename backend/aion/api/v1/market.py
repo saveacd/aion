@@ -238,3 +238,186 @@ async def derivatives(
             captured_at=row.captured_at,
         ),
     )
+
+
+@router.get("/microstructure/{symbol}")
+async def microstructure_history(
+    db: DbSession,
+    user: CurrentUser,
+    symbol: Annotated[str, Path(pattern=SYMBOL_PATTERN)],
+    limit: Annotated[int, Query(ge=1, le=200)] = 50,
+) -> dict[str, Any]:
+    """Return archived order-book depth snapshots, aggTrades imbalance,
+    liquidations, and long/short ratio series for research & observability.
+    """
+    from aion.models.market import (
+        MarketAggTrade,
+        MarketLiquidation,
+        MarketLongShortRatio,
+        MarketOrderBookSnapshot,
+    )
+
+    normalized = _normalize(symbol)
+    books = (
+        await db.execute(
+            select(MarketOrderBookSnapshot)
+            .where(MarketOrderBookSnapshot.symbol == normalized)
+            .order_by(MarketOrderBookSnapshot.captured_at.desc())
+            .limit(limit)
+        )
+    ).scalars().all()
+    trades = (
+        await db.execute(
+            select(MarketAggTrade)
+            .where(MarketAggTrade.symbol == normalized)
+            .order_by(MarketAggTrade.traded_at.desc())
+            .limit(limit)
+        )
+    ).scalars().all()
+    liqs = (
+        await db.execute(
+            select(MarketLiquidation)
+            .where(MarketLiquidation.symbol == normalized)
+            .order_by(MarketLiquidation.event_time.desc())
+            .limit(limit)
+        )
+    ).scalars().all()
+    ratios = (
+        await db.execute(
+            select(MarketLongShortRatio)
+            .where(MarketLongShortRatio.symbol == normalized)
+            .order_by(MarketLongShortRatio.captured_at.desc())
+            .limit(limit)
+        )
+    ).scalars().all()
+
+    taker_buy_quote = sum((float(t.quote_quantity) for t in trades if not t.is_buyer_maker), 0.0)
+    taker_sell_quote = sum((float(t.quote_quantity) for t in trades if t.is_buyer_maker), 0.0)
+    total_flow = taker_buy_quote + taker_sell_quote
+
+    return {
+        "symbol": normalized,
+        "orderbook_snapshots": [
+            {
+                "captured_at": b.captured_at,
+                "best_bid": str(b.best_bid),
+                "best_ask": str(b.best_ask),
+                "spread_bps": str(b.spread_bps),
+                "bid_depth_usd": str(b.bid_depth_usd),
+                "ask_depth_usd": str(b.ask_depth_usd),
+                "imbalance_ratio": str(b.imbalance_ratio),
+            }
+            for b in books
+        ],
+        "agg_trades_summary": {
+            "sample_count": len(trades),
+            "taker_buy_quote_usd": round(taker_buy_quote, 2),
+            "taker_sell_quote_usd": round(taker_sell_quote, 2),
+            "net_flow_imbalance": round((taker_buy_quote - taker_sell_quote) / total_flow, 6)
+            if total_flow > 0
+            else 0.0,
+        },
+        "liquidations": [
+            {
+                "event_time": item.event_time,
+                "side": item.side,
+                "price": str(item.price),
+                "quantity": str(item.quantity),
+                "notional_usd": str(item.notional_usd),
+            }
+            for item in liqs
+        ],
+        "long_short_ratios": [
+            {
+                "captured_at": r.captured_at,
+                "period": r.period,
+                "long_short_ratio": str(r.long_short_ratio),
+                "taker_buy_sell_ratio": str(r.taker_buy_sell_ratio)
+                if r.taker_buy_sell_ratio is not None
+                else None,
+            }
+            for r in ratios
+        ],
+    }
+
+
+@router.get("/quality/{symbol}")
+async def market_data_quality(
+    db: DbSession,
+    settings: SettingsDep,
+    user: CurrentUser,
+    symbol: Annotated[str, Path(pattern=SYMBOL_PATTERN)],
+    interval: Annotated[str, Query(pattern=INTERVAL_PATTERN)] = "15m",
+) -> dict[str, Any]:
+    """Return unified market data quality scorecard and clock-skew status."""
+    from sqlalchemy import func
+
+    from aion.models.market import (
+        MarketAggTrade,
+        MarketLiquidation,
+        MarketLongShortRatio,
+        MarketOrderBookSnapshot,
+        MarketSnapshot,
+    )
+    from aion.quant.data_quality import build_data_quality_scorecard
+
+    normalized = _normalize(symbol)
+    rows = list(
+        reversed(
+            (
+                await db.execute(
+                    select(MarketCandle)
+                    .where(
+                        MarketCandle.symbol == normalized,
+                        MarketCandle.interval == interval,
+                        MarketCandle.is_final.is_(True),
+                    )
+                    .order_by(MarketCandle.open_time.desc())
+                    .limit(500)
+                )
+            ).scalars().all()
+        )
+    )
+    latest_snap = await db.scalar(
+        select(MarketSnapshot)
+        .where(MarketSnapshot.symbol == normalized)
+        .order_by(MarketSnapshot.captured_at.desc())
+        .limit(1)
+    )
+    micro_counts = {
+        "orderbook_snapshots": int(
+            await db.scalar(
+                select(func.count()).select_from(MarketOrderBookSnapshot).where(MarketOrderBookSnapshot.symbol == normalized)
+            )
+            or 0
+        ),
+        "agg_trades": int(
+            await db.scalar(
+                select(func.count()).select_from(MarketAggTrade).where(MarketAggTrade.symbol == normalized)
+            )
+            or 0
+        ),
+        "liquidations": int(
+            await db.scalar(
+                select(func.count()).select_from(MarketLiquidation).where(MarketLiquidation.symbol == normalized)
+            )
+            or 0
+        ),
+        "long_short_ratios": int(
+            await db.scalar(
+                select(func.count()).select_from(MarketLongShortRatio).where(MarketLongShortRatio.symbol == normalized)
+            )
+            or 0
+        ),
+    }
+    now = utcnow()
+    ex_ts = latest_snap.source_ts if (latest_snap and latest_snap.source_ts) else now
+    scorecard = build_data_quality_scorecard(
+        rows,
+        interval_seconds=INTERVAL_SECONDS[interval],
+        as_of=now,
+        exchange_time=ex_ts,
+        max_staleness_seconds=float(INTERVAL_SECONDS[interval] + settings.market_stale_seconds),
+        microstructure_counts=micro_counts,
+    )
+    return {"symbol": normalized, "interval": interval, **scorecard}

@@ -16,16 +16,38 @@ INTERVAL_SECONDS = {
 }
 
 
-def freeze_candles(rows, *, symbol: str, interval: str, as_of: dt.datetime, funding=()) -> dict:
-    bars = [
-        {
-            "t": row.open_time.astimezone(dt.UTC).isoformat(), "end": row.close_time.astimezone(dt.UTC).isoformat(), "source": row.source,
-            **{key: str(getattr(row, field)) for key, field in (
-                ("o", "open"), ("h", "high"), ("l", "low"), ("c", "close"), ("v", "volume")
-            )},
+def freeze_candles(
+    rows,
+    *,
+    symbol: str,
+    interval: str,
+    as_of: dt.datetime,
+    funding=(),
+    microstructure_by_bar: dict[str, dict[str, str]] | None = None,
+) -> dict:
+    bars = []
+    for row in rows:
+        if not (row.is_final and row.close_time <= as_of):
+            continue
+        t_iso = row.open_time.astimezone(dt.UTC).isoformat()
+        entry = {
+            "t": t_iso,
+            "end": row.close_time.astimezone(dt.UTC).isoformat(),
+            "source": row.source,
+            **{
+                key: str(getattr(row, field))
+                for key, field in (
+                    ("o", "open"),
+                    ("h", "high"),
+                    ("l", "low"),
+                    ("c", "close"),
+                    ("v", "volume"),
+                )
+            },
         }
-        for row in rows if row.is_final and row.close_time <= as_of
-    ]
+        if microstructure_by_bar and t_iso in microstructure_by_bar:
+            entry.update(microstructure_by_bar[t_iso])
+        bars.append(entry)
     period = INTERVAL_SECONDS.get(interval)
     manifest = {"schema_version": 1, "symbol": symbol, "interval": interval,
                 "as_of": as_of.astimezone(dt.UTC).isoformat(), "bars": bars,

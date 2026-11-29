@@ -267,5 +267,80 @@ async def persist_discovery(db: AsyncSession, task: FactorResearchTask, dataset:
         if evidence:
             changes.append(_record_evidence(db, record, task, dataset, peers, evidence))
             consumed.append(evidence["primary"]["last_label_at"])
+            await _maybe_archive_qd_elite(db, task, record, dataset, candidate, evidence["primary"])
     return {"changes": changes, "discovery_watermark": max(consumed, default=watermark),
             "adoption": "VALIDATED" if consumed else "NO_NEW_EVIDENCE"}
+
+
+async def _maybe_archive_qd_elite(
+    db: AsyncSession,
+    task: FactorResearchTask,
+    record: FactorRecord,
+    dataset: dict,
+    candidate: dict,
+    primary_metrics: dict,
+) -> None:
+    """Update MAP-Elites QD niche table when a candidate beats the existing niche elite."""
+    from aion.models.research import FactorQDArchiveEntry
+    from aion.quant.factor_ensemble import detect_market_regime
+    from aion.quant.qd_archive import (
+        QualityDiversityArchive,
+        canonical_ast_fingerprint,
+        classify_economic_mechanism,
+    )
+
+    rank_ic = float(primary_metrics.get("rank_ic") or 0.0)
+    net_ret = float(primary_metrics.get("net_return_per_interval") or 0.0)
+    quality = abs(rank_ic)
+    if quality < 0.02 or net_ret <= 0.0:
+        return
+
+    bars = dataset.get("bars") or []
+    regime = detect_market_regime(bars[-60:])["label"] if len(bars) >= 30 else "ALL"
+    mech = classify_economic_mechanism(record.expression)
+    h_bucket = QualityDiversityArchive.horizon_bucket(task.horizon_bars)
+    fp = canonical_ast_fingerprint(record.expression)
+    novelty = float(candidate.get("novelty_score") or 0.5)
+
+    existing = await db.scalar(
+        select(FactorQDArchiveEntry)
+        .where(
+            FactorQDArchiveEntry.user_id == task.user_id,
+            FactorQDArchiveEntry.symbol == task.symbol,
+            FactorQDArchiveEntry.interval == task.interval,
+            FactorQDArchiveEntry.economic_mechanism == mech,
+            FactorQDArchiveEntry.primary_regime == regime,
+            FactorQDArchiveEntry.horizon_bucket == h_bucket,
+        )
+        .with_for_update()
+    )
+    if existing is not None:
+        if float(existing.quality_score) >= quality:
+            return
+        existing.ast_fingerprint = fp
+        existing.expression = record.expression
+        existing.quality_score = Decimal(f"{quality:.8f}")
+        existing.novelty_score = Decimal(f"{novelty:.8f}")
+        existing.rank_ic = Decimal(f"{rank_ic:.8f}")
+        existing.net_return = Decimal(f"{net_ret:.8f}")
+        existing.factor_id = record.id
+        existing.details = {"task_id": str(task.id), "dataset_id": dataset.get("dataset_id")}
+    else:
+        db.add(
+            FactorQDArchiveEntry(
+                user_id=task.user_id,
+                symbol=task.symbol,
+                interval=task.interval,
+                economic_mechanism=mech,
+                primary_regime=regime,
+                horizon_bucket=h_bucket,
+                ast_fingerprint=fp,
+                expression=record.expression,
+                quality_score=Decimal(f"{quality:.8f}"),
+                novelty_score=Decimal(f"{novelty:.8f}"),
+                rank_ic=Decimal(f"{rank_ic:.8f}"),
+                net_return=Decimal(f"{net_ret:.8f}"),
+                factor_id=record.id,
+                details={"task_id": str(task.id), "dataset_id": dataset.get("dataset_id")},
+            )
+        )

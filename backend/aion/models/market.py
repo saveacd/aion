@@ -5,6 +5,7 @@ from decimal import Decimal
 from typing import Any
 
 from sqlalchemy import (
+    BigInteger,
     Boolean,
     DateTime,
     Index,
@@ -13,6 +14,7 @@ from sqlalchemy import (
     String,
     UniqueConstraint,
 )
+from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column
 
 from aion.models.base import Base, CreatedAt, Timestamped, UUIDPrimaryKey, utcnow
@@ -116,3 +118,67 @@ class MarketFundingSettlement(CreatedAt, Base):
     symbol: Mapped[str] = mapped_column(String(32), primary_key=True)
     settled_at: Mapped[dt.datetime] = mapped_column(DateTime(timezone=True), primary_key=True)
     rate: Mapped[Decimal] = mapped_column(Numeric(38, 12), nullable=False)
+
+
+class MarketOrderBookSnapshot(UUIDPrimaryKey, CreatedAt, Base):
+    """Historical order book depth snapshot and top-level liquidity imbalance (v2.15-B)."""
+
+    __tablename__ = "market_orderbook_snapshots"
+    __table_args__ = (Index("ix_market_orderbook_symbol_ts", "symbol", "captured_at"),)
+
+    symbol: Mapped[str] = mapped_column(String(32), nullable=False)
+    captured_at: Mapped[dt.datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
+    best_bid: Mapped[Decimal] = mapped_column(Numeric(38, 12), nullable=False)
+    best_ask: Mapped[Decimal] = mapped_column(Numeric(38, 12), nullable=False)
+    spread_bps: Mapped[Decimal] = mapped_column(Numeric(20, 8), nullable=False)
+    bid_depth_usd: Mapped[Decimal] = mapped_column(Numeric(38, 12), nullable=False)
+    ask_depth_usd: Mapped[Decimal] = mapped_column(Numeric(38, 12), nullable=False)
+    imbalance_ratio: Mapped[Decimal] = mapped_column(Numeric(20, 8), nullable=False)
+    bids: Mapped[list[Any]] = mapped_column(JSONB, nullable=False, default=list)
+    asks: Mapped[list[Any]] = mapped_column(JSONB, nullable=False, default=list)
+
+
+class MarketAggTrade(CreatedAt, Base):
+    """Historical aggregated trade flow record for order-flow toxicity & imbalance (v2.15-B)."""
+
+    __tablename__ = "market_agg_trades"
+    __table_args__ = (Index("ix_market_agg_trades_symbol_ts", "symbol", "traded_at"),)
+
+    symbol: Mapped[str] = mapped_column(String(32), primary_key=True)
+    agg_trade_id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
+    price: Mapped[Decimal] = mapped_column(Numeric(38, 12), nullable=False)
+    quantity: Mapped[Decimal] = mapped_column(Numeric(38, 12), nullable=False)
+    quote_quantity: Mapped[Decimal] = mapped_column(Numeric(38, 12), nullable=False)
+    is_buyer_maker: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    traded_at: Mapped[dt.datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+
+
+class MarketLiquidation(UUIDPrimaryKey, CreatedAt, Base):
+    """Historical forced liquidation print (v2.15-B)."""
+
+    __tablename__ = "market_liquidations"
+    __table_args__ = (
+        Index("ix_market_liquidations_symbol_ts", "symbol", "event_time"),
+        UniqueConstraint("symbol", "side", "event_time", "price", "quantity", name="uq_market_liquidation_print"),
+    )
+
+    symbol: Mapped[str] = mapped_column(String(32), nullable=False)
+    side: Mapped[str] = mapped_column(String(8), nullable=False)  # BUY | SELL
+    price: Mapped[Decimal] = mapped_column(Numeric(38, 12), nullable=False)
+    quantity: Mapped[Decimal] = mapped_column(Numeric(38, 12), nullable=False)
+    notional_usd: Mapped[Decimal] = mapped_column(Numeric(38, 12), nullable=False)
+    event_time: Mapped[dt.datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+
+
+class MarketLongShortRatio(CreatedAt, Base):
+    """Historical long/short account & taker buy/sell ratio series (v2.15-B)."""
+
+    __tablename__ = "market_long_short_ratios"
+
+    symbol: Mapped[str] = mapped_column(String(32), primary_key=True)
+    period: Mapped[str] = mapped_column(String(8), primary_key=True)
+    captured_at: Mapped[dt.datetime] = mapped_column(DateTime(timezone=True), primary_key=True)
+    long_short_ratio: Mapped[Decimal] = mapped_column(Numeric(20, 8), nullable=False)
+    long_account: Mapped[Decimal | None] = mapped_column(Numeric(20, 8))
+    short_account: Mapped[Decimal | None] = mapped_column(Numeric(20, 8))
+    taker_buy_sell_ratio: Mapped[Decimal | None] = mapped_column(Numeric(20, 8))

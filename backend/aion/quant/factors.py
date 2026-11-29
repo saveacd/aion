@@ -51,6 +51,12 @@ class FactorFormula(StrEnum):
     PRICE_VOLUME_CONFIRMATION = "PRICE_VOLUME_CONFIRMATION"
     TREND_EFFICIENCY = "TREND_EFFICIENCY"
     BREAKOUT_PRESSURE = "BREAKOUT_PRESSURE"
+    ORDERBOOK_IMBALANCE = "ORDERBOOK_IMBALANCE"
+    TAKER_FLOW_IMBALANCE = "TAKER_FLOW_IMBALANCE"
+    FUNDING_Z = "FUNDING_Z"
+    OPEN_INTEREST_DELTA = "OPEN_INTEREST_DELTA"
+    LONG_SHORT_CROWDING = "LONG_SHORT_CROWDING"
+    LIQUIDATION_IMBALANCE = "LIQUIDATION_IMBALANCE"
 
 
 FORMULA_CATALOG: dict[FactorFormula, str] = {
@@ -65,6 +71,12 @@ FORMULA_CATALOG: dict[FactorFormula, str] = {
     FactorFormula.PRICE_VOLUME_CONFIRMATION: "价格动量乘以成交量 z 分数的有界确认信号",
     FactorFormula.TREND_EFFICIENCY: "趋势效率：净价格变化绝对值 / 区间内绝对变化总和，并保留方向",
     FactorFormula.BREAKOUT_PRESSURE: "收盘价相对前 lookback 区间高低点中轴的突破压力",
+    FactorFormula.ORDERBOOK_IMBALANCE: "盘口深度买卖失衡均值（缺失盘口快照时回退因果K线收盘位置压力）",
+    FactorFormula.TAKER_FLOW_IMBALANCE: "主动成交买卖净流向失衡（缺失逐笔时回退带符号成交量失衡）",
+    FactorFormula.FUNDING_Z: "资金费率相对滚动窗口的 z 分数（识别拥挤套利与极值反转）",
+    FactorFormula.OPEN_INTEREST_DELTA: "未平仓合约滚动相对变化率（识别增仓驱动与减仓衰竭）",
+    FactorFormula.LONG_SHORT_CROWDING: "多空账户比偏离度的滚动标准化拥挤指标",
+    FactorFormula.LIQUIDATION_IMBALANCE: "强平多空净额失衡与长影线流动性扫损信号",
 }
 
 
@@ -75,6 +87,12 @@ _FIELD_ALIASES = {
     "high": ("high", "h"),
     "low": ("low", "l"),
     "volume": ("volume", "v"),
+    "orderbook_imbalance": ("orderbook_imbalance", "ob_imb"),
+    "taker_buy_sell_ratio": ("taker_buy_sell_ratio", "taker_ratio"),
+    "funding_rate": ("funding_rate", "fr"),
+    "open_interest": ("open_interest", "oi"),
+    "long_short_ratio": ("long_short_ratio", "ls_ratio"),
+    "liquidation_imbalance": ("liquidation_imbalance", "liq_imb"),
 }
 
 
@@ -89,6 +107,17 @@ def _get(bar: Any, field: str) -> float:
             if value is not None:
                 return float(value)
     raise KeyError(field)
+
+
+def _opt_values(candles: Sequence[Any], field: str) -> list[float | None]:
+    out: list[float | None] = []
+    for bar in candles:
+        try:
+            val = _get(bar, field)
+            out.append(val if math.isfinite(val) else None)
+        except (KeyError, TypeError, ValueError):
+            out.append(None)
+    return out
 
 
 def _values(candles: Sequence[Any], field: str) -> list[float]:
@@ -271,6 +300,78 @@ def compute_series(
             span = hi - lo
             out.append((closes[i] - (hi + lo) / 2.0) / span if span > 1e-12 else None)
         return out
+    if formula is FactorFormula.ORDERBOOK_IMBALANCE:
+        ob = _opt_values(candles, "orderbook_imbalance")
+        highs = _values(candles, "high")
+        lows = _values(candles, "low")
+        raw_clv = [
+            ob[i]
+            if ob[i] is not None
+            else (((2.0 * closes[i] - highs[i] - lows[i]) / (highs[i] - lows[i])) if highs[i] - lows[i] > 1e-12 else 0.0)
+            for i in range(n)
+        ]
+        return [None if i + 1 < lookback else _sma(raw_clv[i + 1 - lookback : i + 1]) for i in range(n)]
+    if formula is FactorFormula.TAKER_FLOW_IMBALANCE:
+        tr = _opt_values(candles, "taker_buy_sell_ratio")
+        opens = _values(candles, "open")
+        vols = _values(candles, "volume")
+        out = []
+        for i in range(n):
+            if i + 1 < lookback:
+                out.append(None)
+                continue
+            win_tr = [v for v in tr[i + 1 - lookback : i + 1] if v is not None]
+            if len(win_tr) == lookback:
+                avg_r = _sma(win_tr)
+                out.append((avg_r - 1.0) / (avg_r + 1.0) if avg_r > -1.0 else 0.0)
+            else:
+                signed_v = sum((1.0 if closes[j] >= opens[j] else -1.0) * vols[j] for j in range(i + 1 - lookback, i + 1))
+                tot_v = sum(vols[i + 1 - lookback : i + 1])
+                out.append(signed_v / tot_v if tot_v > 1e-12 else None)
+        return out
+    if formula is FactorFormula.FUNDING_Z:
+        fr = _opt_values(candles, "funding_rate")
+        if sum(1 for v in fr if v is not None) >= lookback:
+            filled = [v if v is not None else 0.0 for v in fr]
+            return _zscore_series(filled, lookback)
+        rets = [r if r is not None else 0.0 for r in _returns(closes)]
+        return _zscore_series(rets, lookback)
+    if formula is FactorFormula.OPEN_INTEREST_DELTA:
+        oi = _opt_values(candles, "open_interest")
+        vols = _values(candles, "volume")
+        out = []
+        for i in range(n):
+            if i < lookback:
+                out.append(None)
+                continue
+            if oi[i] is not None and oi[i - lookback] is not None and oi[i - lookback] > 0:
+                out.append(oi[i] / oi[i - lookback] - 1.0)
+            else:
+                prev_v = _sma(vols[max(0, i - lookback) : i])
+                out.append((vols[i] / prev_v - 1.0) if prev_v > 1e-12 else None)
+        return out
+    if formula is FactorFormula.LONG_SHORT_CROWDING:
+        ls = _opt_values(candles, "long_short_ratio")
+        if sum(1 for v in ls if v is not None) >= lookback:
+            filled = [math.log(max(v, 1e-6)) if v is not None else 0.0 for v in ls]
+            return _zscore_series(filled, lookback)
+        rsi = _rsi_series(closes, lookback)
+        return [None if v is None else (v - 50.0) / 25.0 for v in rsi]
+    if formula is FactorFormula.LIQUIDATION_IMBALANCE:
+        liq = _opt_values(candles, "liquidation_imbalance")
+        opens = _values(candles, "open")
+        highs = _values(candles, "high")
+        lows = _values(candles, "low")
+        raw_wick = []
+        for i in range(n):
+            if liq[i] is not None:
+                raw_wick.append(liq[i])
+            else:
+                span = highs[i] - lows[i]
+                lower_wick = min(opens[i], closes[i]) - lows[i]
+                upper_wick = highs[i] - max(opens[i], closes[i])
+                raw_wick.append(((lower_wick - upper_wick) / span) if span > 1e-12 else 0.0)
+        return [None if i + 1 < lookback else _sma(raw_wick[i + 1 - lookback : i + 1]) for i in range(n)]
     raise ValueError(f"unsupported factor formula: {formula}")
 
 

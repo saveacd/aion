@@ -132,3 +132,37 @@ class StrategyBacktest(OwnedMixin, UUIDPrimaryKey, CreatedAt, Base):
     assumptions: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False, default=dict)
     error: Mapped[str | None] = mapped_column(Text)
     finished_at: Mapped[object | None] = mapped_column(DateTime(timezone=True))
+
+
+class FactorQDArchiveEntry(OwnedMixin, UUIDPrimaryKey, CreatedAt, Base):
+    """MAP-Elites Quality–Diversity niche elite record (v2.16-B)."""
+
+    __tablename__ = "factor_qd_archive"
+    __table_args__ = (
+        UniqueConstraint(
+            "user_id",
+            "symbol",
+            "interval",
+            "economic_mechanism",
+            "primary_regime",
+            "horizon_bucket",
+            name="uq_factor_qd_niche",
+        ),
+        Index("ix_factor_qd_symbol_quality", "symbol", "quality_score"),
+    )
+
+    symbol: Mapped[str] = mapped_column(String(32), nullable=False)
+    interval: Mapped[str] = mapped_column(String(8), nullable=False)
+    economic_mechanism: Mapped[str] = mapped_column(String(48), nullable=False)
+    primary_regime: Mapped[str] = mapped_column(String(24), nullable=False, default="ALL")
+    horizon_bucket: Mapped[str] = mapped_column(String(16), nullable=False, default="medium")
+    ast_fingerprint: Mapped[str] = mapped_column(String(32), nullable=False)
+    expression: Mapped[Any] = mapped_column(JSONB, nullable=False)
+    quality_score: Mapped[object] = mapped_column(Numeric(16, 8), nullable=False)
+    novelty_score: Mapped[object] = mapped_column(Numeric(16, 8), nullable=False)
+    rank_ic: Mapped[object] = mapped_column(Numeric(16, 8), nullable=False)
+    net_return: Mapped[object] = mapped_column(Numeric(16, 8), nullable=False)
+    factor_id: Mapped[uuid.UUID | None] = mapped_column(
+        PGUUID(as_uuid=True), ForeignKey("factor_records.id", ondelete="SET NULL")
+    )
+    details: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False, default=dict)

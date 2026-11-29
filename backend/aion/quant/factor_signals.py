@@ -33,6 +33,12 @@ def normalize_factor_value(formula: str, value: float) -> float:
         FactorFormula.PRICE_VOLUME_CONFIRMATION: 0.03,
         FactorFormula.TREND_EFFICIENCY: 0.5,
         FactorFormula.BREAKOUT_PRESSURE: 0.5,
+        FactorFormula.ORDERBOOK_IMBALANCE: 0.35,
+        FactorFormula.TAKER_FLOW_IMBALANCE: 0.30,
+        FactorFormula.FUNDING_Z: 2.0,
+        FactorFormula.OPEN_INTEREST_DELTA: 0.10,
+        FactorFormula.LONG_SHORT_CROWDING: 2.0,
+        FactorFormula.LIQUIDATION_IMBALANCE: 0.35,
     }
     if formula == DSL_FORMULA:
         return normalize_expression_value(value)

@@ -19,7 +19,14 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from aion.core.redis import distributed_lock
 from aion.models import DerivativesSnapshot, MarketCandle, MarketSnapshot, MarketSymbol
-from aion.models.market import MarketCandleRevision, MarketFundingSettlement
+from aion.models.market import (
+    MarketAggTrade,
+    MarketCandleRevision,
+    MarketFundingSettlement,
+    MarketLiquidation,
+    MarketLongShortRatio,
+    MarketOrderBookSnapshot,
+)
 from aion.quant.datasets import INTERVAL_SECONDS
 
 logger = logging.getLogger(__name__)
@@ -96,6 +103,217 @@ async def sync_symbols(
     return updated
 
 
+async def ingest_orderbook_payload(
+    db: AsyncSession, symbol: str, payload: dict[str, Any], captured_at: dt.datetime | None = None
+) -> int:
+    """Persist one validated order-book depth snapshot with liquidity imbalance."""
+    raw_bids = payload.get("bids") or []
+    raw_asks = payload.get("asks") or []
+    if not raw_bids or not raw_asks:
+        return 0
+    bids = [[str(p), str(q)] for p, q, *_ in raw_bids[:20] if _dec(p) and _dec(q)]
+    asks = [[str(p), str(q)] for p, q, *_ in raw_asks[:20] if _dec(p) and _dec(q)]
+    if not bids or not asks:
+        return 0
+    best_bid = D(bids[0][0])
+    best_ask = D(asks[0][0])
+    if best_bid <= 0 or best_ask <= 0 or best_ask < best_bid:
+        return 0
+    mid = (best_bid + best_ask) / D("2")
+    spread_bps = (best_ask - best_bid) / mid * D("10000")
+    bid_depth = sum((D(p) * D(q) for p, q in bids), D("0"))
+    ask_depth = sum((D(p) * D(q) for p, q in asks), D("0"))
+    total_depth = bid_depth + ask_depth
+    imbalance = (bid_depth - ask_depth) / total_depth if total_depth > 0 else D("0")
+    db.add(
+        MarketOrderBookSnapshot(
+            symbol=symbol.upper(),
+            captured_at=captured_at or dt.datetime.now(dt.UTC),
+            best_bid=best_bid,
+            best_ask=best_ask,
+            spread_bps=spread_bps,
+            bid_depth_usd=bid_depth,
+            ask_depth_usd=ask_depth,
+            imbalance_ratio=imbalance,
+            bids=bids,
+            asks=asks,
+        )
+    )
+    await db.flush()
+    return 1
+
+
+async def ingest_agg_trades_payload(
+    db: AsyncSession, symbol: str, items: list[dict[str, Any]], server_time: dt.datetime
+) -> int:
+    """Persist idempotent public aggregated trades."""
+    rows: list[dict[str, Any]] = []
+    seen: set[int] = set()
+    for item in items:
+        tid = item.get("a")
+        price = _dec(item.get("p"))
+        qty = _dec(item.get("q"))
+        ts = _ms(item.get("T"))
+        if (
+            tid is None
+            or int(tid) in seen
+            or price is None
+            or qty is None
+            or price <= 0
+            or qty <= 0
+            or ts is None
+            or ts > server_time + dt.timedelta(seconds=5)
+        ):
+            continue
+        seen.add(int(tid))
+        rows.append({
+            "symbol": symbol.upper(),
+            "agg_trade_id": int(tid),
+            "price": price,
+            "quantity": qty,
+            "quote_quantity": price * qty,
+            "is_buyer_maker": bool(item.get("m", False)),
+            "traded_at": ts,
+        })
+    if rows:
+        await db.execute(pg_insert(MarketAggTrade).on_conflict_do_nothing(), rows)
+    return len(rows)
+
+
+async def ingest_liquidations_payload(
+    db: AsyncSession, symbol: str, items: list[dict[str, Any]], server_time: dt.datetime
+) -> int:
+    """Persist idempotent forced liquidation prints."""
+    import uuid as _uuid
+
+    rows: list[dict[str, Any]] = []
+    for item in items:
+        inner = item.get("o") if isinstance(item.get("o"), dict) else item
+        side = str(inner.get("S") or inner.get("side") or "").upper()
+        price = _dec(inner.get("ap") or inner.get("p") or inner.get("price"))
+        qty = _dec(inner.get("q") or inner.get("origQty") or inner.get("quantity"))
+        ts = _ms(inner.get("T") or inner.get("time"))
+        if (
+            side not in {"BUY", "SELL"}
+            or price is None
+            or qty is None
+            or price <= 0
+            or qty <= 0
+            or ts is None
+            or ts > server_time + dt.timedelta(seconds=10)
+        ):
+            continue
+        rows.append({
+            "id": _uuid.uuid4(),
+            "symbol": symbol.upper(),
+            "side": side,
+            "price": price,
+            "quantity": qty,
+            "notional_usd": price * qty,
+            "event_time": ts,
+        })
+    if rows:
+        await db.execute(
+            pg_insert(MarketLiquidation).on_conflict_do_nothing(
+                constraint="uq_market_liquidation_print"
+            ),
+            rows,
+        )
+    return len(rows)
+
+
+async def ingest_long_short_payload(
+    db: AsyncSession,
+    symbol: str,
+    period: str,
+    account_ratios: list[dict[str, Any]],
+    taker_ratios: list[dict[str, Any]] | None = None,
+) -> int:
+    """Persist historical long/short account and taker buy/sell ratios."""
+    taker_by_ts: dict[dt.datetime, Decimal] = {}
+    for item in taker_ratios or ():
+        ts = _ms(item.get("timestamp"))
+        val = _dec(item.get("buySellRatio"))
+        if ts is not None and val is not None and val.is_finite():
+            taker_by_ts[ts] = val
+
+    rows: dict[dt.datetime, dict[str, Any]] = {}
+    for item in account_ratios:
+        ts = _ms(item.get("timestamp"))
+        ls = _dec(item.get("longShortRatio"))
+        if ts is None or ls is None or not ls.is_finite() or ls <= 0:
+            continue
+        rows[ts] = {
+            "symbol": symbol.upper(),
+            "period": period,
+            "captured_at": ts,
+            "long_short_ratio": ls,
+            "long_account": _dec(item.get("longAccount")),
+            "short_account": _dec(item.get("shortAccount")),
+            "taker_buy_sell_ratio": taker_by_ts.get(ts),
+        }
+    if rows:
+        stmt = pg_insert(MarketLongShortRatio)
+        await db.execute(
+            stmt.on_conflict_do_update(
+                index_elements=[
+                    MarketLongShortRatio.symbol,
+                    MarketLongShortRatio.period,
+                    MarketLongShortRatio.captured_at,
+                ],
+                set_={
+                    "long_short_ratio": stmt.excluded.long_short_ratio,
+                    "long_account": stmt.excluded.long_account,
+                    "short_account": stmt.excluded.short_account,
+                    "taker_buy_sell_ratio": stmt.excluded.taker_buy_sell_ratio,
+                },
+            ),
+            list(rows.values()),
+        )
+    return len(rows)
+
+
+async def _ingest_microstructure(
+    client: httpx.AsyncClient, db: AsyncSession, symbol: str, server_time: dt.datetime, now: dt.datetime
+) -> dict[str, int]:
+    out = {"orderbooks": 0, "agg_trades": 0, "long_short_ratios": 0, "liquidations": 0}
+    try:
+        depth = await _get(client, "/fapi/v1/depth", {"symbol": symbol, "limit": 20})
+        out["orderbooks"] = await ingest_orderbook_payload(db, symbol, depth, now)
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("orderbook ingest skipped for %s: %s", symbol, exc)
+    try:
+        trades = await _get(client, "/fapi/v1/aggTrades", {"symbol": symbol, "limit": 100})
+        if isinstance(trades, list):
+            out["agg_trades"] = await ingest_agg_trades_payload(db, symbol, trades, server_time)
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("aggTrades ingest skipped for %s: %s", symbol, exc)
+    try:
+        ls_rows = await _get(
+            client, "/futures/data/globalLongShortAccountRatio", {"symbol": symbol, "period": "15m", "limit": 30}
+        )
+        try:
+            taker_rows = await _get(
+                client, "/futures/data/takerlongshortRatio", {"symbol": symbol, "period": "15m", "limit": 30}
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("taker ratio ingest skipped for %s: %s", symbol, exc)
+            taker_rows = []
+        if isinstance(ls_rows, list):
+            out["long_short_ratios"] = await ingest_long_short_payload(
+                db, symbol, "15m", ls_rows, taker_rows if isinstance(taker_rows, list) else None
+            )
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("long/short ratio ingest skipped for %s: %s", symbol, exc)
+    try:
+        liqs = await _get(client, "/fapi/v1/allForceOrders", {"symbol": symbol, "limit": 50})
+        if isinstance(liqs, list):
+            out["liquidations"] = await ingest_liquidations_payload(db, symbol, liqs, server_time)
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("liquidations ingest skipped for %s: %s", symbol, exc)
+    return out
+
+
 async def _ingest_symbol(
     client: httpx.AsyncClient, db: AsyncSession, symbol: str
 ) -> dict[str, int]:
@@ -167,6 +385,8 @@ async def _ingest_symbol(
         counts["derivatives"] = 1
 
     counts["funding_settlements"] = await _ingest_funding(client, db, symbol, server_time)
+    micro_counts = await _ingest_microstructure(client, db, symbol, server_time, now)
+    counts.update(micro_counts)
 
     # Re-fetch a bounded history window so reconnects can repair missing rows.
     counts["invalid_candles"] = 0

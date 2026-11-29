@@ -27,12 +27,29 @@ from aion.models.autopilot import (
     PaperPosition,
     TradeOutcome,
 )
-from aion.models.research import (FactorResearchTask, FactorValidationResult, FactorVersion, FactorLifecycleEvent, ResearchTaskLog, FactorEnsembleVersion, StrategyCandidate, PaperStrategySession, PaperTradeRecord, StrategyApproval, StrategyBacktest)
+from aion.models.research import (
+    FactorEnsembleVersion,
+    FactorLifecycleEvent,
+    FactorQDArchiveEntry,
+    FactorResearchTask,
+    FactorValidationResult,
+    FactorVersion,
+    PaperStrategySession,
+    PaperTradeRecord,
+    ResearchTaskLog,
+    StrategyApproval,
+    StrategyBacktest,
+    StrategyCandidate,
+)
 from aion.models.base import Base
 from aion.models.factors import FactorRecord
 from aion.models.market import (
     DerivativesSnapshot,
+    MarketAggTrade,
     MarketCandle,
+    MarketLiquidation,
+    MarketLongShortRatio,
+    MarketOrderBookSnapshot,
     MarketSnapshot,
     MarketSymbol,
 )
@@ -62,6 +79,7 @@ __all__ = [
     "DeviceSession",
     "ExchangeAccount",
     "FactorRecord",
+    "FactorQDArchiveEntry",
     "FactorResearchTask",
     "FactorValidationResult",
     "FactorVersion",
@@ -77,7 +95,11 @@ __all__ = [
     "IdempotencyKey",
     "LearningLesson",
     "LivePosition",
+    "MarketAggTrade",
     "MarketCandle",
+    "MarketLiquidation",
+    "MarketLongShortRatio",
+    "MarketOrderBookSnapshot",
     "MarketSnapshot",
     "MarketSymbol",
     "ModelCall",

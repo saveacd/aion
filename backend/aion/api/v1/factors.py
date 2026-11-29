@@ -446,3 +446,46 @@ async def factor_history(factor_id: uuid.UUID, user: CurrentUser, db: DbSession)
         versions=[{"version": v.version, "snapshot": v.snapshot, "reason": v.reason, "created_at": v.created_at} for v in versions],
         lifecycle_events=[{"from_status": e.from_status, "to_status": e.to_status, "reason": e.reason, "created_at": e.created_at} for e in events],
     )
+
+
+@router.get("/qd-archive")
+async def list_qd_archive(
+    user: CurrentUser,
+    db: DbSession,
+    symbol: str | None = Query(default=None, max_length=32),
+) -> dict[str, Any]:
+    """Return the user's Quality–Diversity factor archive across mechanism/regime niches."""
+    from aion.models.research import FactorQDArchiveEntry
+    from aion.quant.qd_archive import ECONOMIC_MECHANISMS
+
+    stmt = select(FactorQDArchiveEntry).where(FactorQDArchiveEntry.user_id == user.id)
+    if symbol:
+        stmt = stmt.where(FactorQDArchiveEntry.symbol == symbol.upper())
+    rows = (
+        await db.execute(stmt.order_by(FactorQDArchiveEntry.quality_score.desc()).limit(200))
+    ).scalars().all()
+    mechanisms = sorted({r.economic_mechanism for r in rows})
+    return {
+        "occupied_niches": len(rows),
+        "mechanisms_covered": mechanisms,
+        "mechanism_coverage_ratio": round(len(mechanisms) / len(ECONOMIC_MECHANISMS), 4),
+        "elites": [
+            {
+                "id": str(r.id),
+                "symbol": r.symbol,
+                "interval": r.interval,
+                "economic_mechanism": r.economic_mechanism,
+                "primary_regime": r.primary_regime,
+                "horizon_bucket": r.horizon_bucket,
+                "ast_fingerprint": r.ast_fingerprint,
+                "expression": r.expression,
+                "quality_score": float(r.quality_score),
+                "novelty_score": float(r.novelty_score),
+                "rank_ic": float(r.rank_ic),
+                "net_return": float(r.net_return),
+                "factor_id": str(r.factor_id) if r.factor_id else None,
+                "created_at": r.created_at,
+            }
+            for r in rows
+        ],
+    }

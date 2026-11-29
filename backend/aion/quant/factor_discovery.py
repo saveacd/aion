@@ -12,8 +12,24 @@ from aion.quant.factors import FactorFormula, _rank, _spearman, compute_series
 
 VERSION = 2
 LOOKBACKS = (8, 16, 32)
+EXTENDED_LOOKBACKS = (4, 8, 16, 32, 64)
 LEAVES = ("MOMENTUM", "VOLUME_Z", "MEAN_REVERSION_Z", "RANGE_POSITION", "VOL_ADJUSTED_MOMENTUM")
-ARITY = {"tanh": 1, "add": 2, "mul": 2, "gate": 2}
+MICROSTRUCTURE_LEAVES = (
+    "ORDERBOOK_IMBALANCE",
+    "TAKER_FLOW_IMBALANCE",
+    "FUNDING_Z",
+    "OPEN_INTEREST_DELTA",
+    "LONG_SHORT_CROWDING",
+    "LIQUIDATION_IMBALANCE",
+)
+EXTENDED_LEAVES = LEAVES + MICROSTRUCTURE_LEAVES + (
+    "VOLATILITY_RATIO",
+    "RSI_DEVIATION",
+    "EMA_SLOPE",
+    "TREND_EFFICIENCY",
+    "BREAKOUT_PRESSURE",
+)
+ARITY = {"tanh": 1, "abs": 1, "neg": 1, "add": 2, "sub": 2, "mul": 2, "gate": 2}
 HOLDOUT_COUNT = 3
 ROUND_TRIP_COST = 0.0012
 
@@ -37,7 +53,7 @@ def parse_expression(raw: object, *, depth: int = 0) -> Expression:
     if depth > 5 or not isinstance(raw, list) or not raw or not isinstance(raw[0], str):
         raise ValueError("invalid factor expression")
     op, *args = raw
-    if op in LEAVES and len(args) == 1 and type(args[0]) is int and args[0] in LOOKBACKS:
+    if op in EXTENDED_LEAVES and len(args) == 1 and type(args[0]) is int and args[0] in EXTENDED_LOOKBACKS:
         return Expression(op, lookback=args[0])
     if op == "scale":
         if len(args) != 2 or type(args[0]) not in (int, float) or abs(args[0]) > 4 or not math.isfinite(args[0]):
@@ -70,8 +86,14 @@ def evaluate_expression(expression: Expression, bars: list[dict], cache: dict | 
                     value = expression.coefficient * x
                 case "tanh":
                     value = math.tanh(x)
+                case "abs":
+                    value = abs(x)
+                case "neg":
+                    value = -x
                 case "add":
                     value = x + values[1]
+                case "sub":
+                    value = x - values[1]
                 case "mul":
                     value = x * values[1]
                 case "gate":
@@ -234,3 +256,158 @@ def discover(dataset: dict, horizon: int) -> dict:
         row["holdout"] = metrics
         row["status"] = "PRIMARY_PASS" if metrics["passed"] else "REJECTED"
     return {**report, "status": "COMPLETE"}
+
+
+def discover_extended(
+    dataset: dict,
+    horizon: int,
+    *,
+    llm_seed_expressions: tuple[list, ...] | list[list] = (),
+    existing_peers: tuple[dict, ...] | list[dict] = (),
+    holdout_budget: int = 6,
+) -> dict:
+    """Extended factor discovery (v2.16-B): derivatives & microstructure DSL leaves,
+    controlled LLM hypothesis AST injection, three-layer mechanism deduplication,
+    and MAP-Elites Quality–Diversity Archive population.
+    """
+    from aion.quant.factor_ensemble import detect_market_regime
+    from aion.quant.factor_validation import aligned_observations, window_metrics
+    from aion.quant.qd_archive import (
+        QualityDiversityArchive,
+        classify_economic_mechanism,
+        evaluate_three_layer_deduplication,
+    )
+
+    bars = dataset["bars"]
+    split = len(bars) * 7 // 10
+    if not dataset["quality"]["eligible"] or not 1 <= horizon <= 120:
+        return {"status": "BLOCKED_DATA_QUALITY", "candidates": [], "qd_archive": {}}
+    train = range(0, split - horizon, horizon)
+    test = range(split, len(bars) - horizon, horizon)
+    if len(train) < 25 or len(test) < 15:
+        return {"status": "INSUFFICIENT_NON_OVERLAPPING_LABELS", "candidates": [], "qd_archive": {}}
+
+    closes = [float(bar["c"]) for bar in bars]
+    opens = [float(bar["o"]) for bar in bars]
+
+    active_leaves = LEAVES + MICROSTRUCTURE_LEAVES
+    seeds = [parse_expression([name, window]) for name, window in itertools.product(active_leaves, (8, 16, 32))]
+    trials = set(seeds)
+
+    rejected_llm_seeds: list[dict] = []
+    accepted_llm_seeds = 0
+    for raw_seed in llm_seed_expressions:
+        try:
+            parsed = parse_expression(raw_seed)
+            trials.add(parsed)
+            accepted_llm_seeds += 1
+        except ValueError as exc:
+            rejected_llm_seeds.append({"expression": raw_seed, "reason": str(exc)})
+
+    # Cross-mechanism interactions between microstructure/derivatives and price action.
+    for a in seeds[:5]:
+        for b in seeds[len(LEAVES) * 3 : len(LEAVES) * 3 + 6]:
+            if a.lookback == b.lookback:
+                trials.add(parse_expression(["gate", ["tanh", a.encode()], ["tanh", b.encode()]]))
+                trials.add(parse_expression(["sub", ["tanh", a.encode()], ["tanh", b.encode()]]))
+
+    cache: dict = {}
+    candidates_out: list[dict] = []
+    train_scored: list[tuple[Expression, dict, float]] = []
+    for expression in sorted(trials, key=lambda item: json.dumps(item.encode())):
+        series = evaluate_expression(expression, bars, cache)
+        pairs = _pairs(series, opens, closes, train, horizon)
+        ic = _rank_ic(pairs) if len(pairs) >= 20 else None
+        encoded = expression.encode()
+        mech = classify_economic_mechanism(encoded)
+        row = {
+            "expression": encoded,
+            "economic_mechanism": mech,
+            "train_rank_ic": ic,
+            "train_samples": len(pairs),
+        }
+        candidates_out.append(row)
+        if ic is None:
+            row["status"] = "INSUFFICIENT_SIGNAL"
+            continue
+        train_scored.append((expression, row, ic))
+
+    peer_pool = [
+        {
+            "name": p.get("name", "library_peer"),
+            "expression": p.get("expression"),
+            "economic_mechanism": p.get("economic_mechanism"),
+            "series": p.get("series") or (
+                evaluate_expression(parse_expression(p["expression"]), bars[:split])
+                if p.get("expression")
+                else ()
+            ),
+        }
+        for p in existing_peers
+    ]
+
+    selected: list[tuple[list, dict]] = []
+    for expression, row, ic in sorted(train_scored, key=lambda item: -abs(item[2])):
+        if len(selected) >= holdout_budget:
+            row["status"] = "NOT_SELECTED"
+            continue
+        series = cache[expression]
+        train_slice = [series[i] for i in range(split)]
+        dedup = evaluate_three_layer_deduplication(
+            row["expression"],
+            train_slice,
+            peer_pool,
+            declared_mechanism=row["economic_mechanism"],
+        )
+        row["deduplication"] = dedup
+        if dedup["duplicate"]:
+            row["status"] = f"REDUNDANT_{dedup['reason']}"
+            continue
+        row["direction"] = 1 if ic > 0 else -1
+        row["novelty_score"] = dedup["novelty_score"]
+        selected.append((series, row))
+        peer_pool.append({
+            "name": dedup["ast_fingerprint"],
+            "expression": row["expression"],
+            "economic_mechanism": row["economic_mechanism"],
+            "series": train_slice,
+        })
+
+    qd = QualityDiversityArchive(min_quality_floor=0.02)
+    dominant_regime = detect_market_regime(bars[split:])["label"] if len(bars) - split >= 30 else "ALL"
+
+    for series, row in selected:
+        points = _pairs(series, opens, closes, test, horizon)
+        if len(points) < 15:
+            row["status"] = "INSUFFICIENT_HOLDOUT"
+            continue
+        observations = aligned_observations(bars, series, test, horizon, dataset.get("funding", ()))
+        holdout_metrics = window_metrics(observations, row["direction"], len(selected))
+        row["holdout"] = holdout_metrics
+        row["status"] = "PRIMARY_PASS" if holdout_metrics["passed"] else "REJECTED"
+
+        oos_ic = abs(float(holdout_metrics.get("rank_ic") or 0.0))
+        net_ret = float(holdout_metrics.get("net_return_per_interval") or 0.0)
+        row["qd_admission"] = qd.try_insert(
+            expression=row["expression"],
+            economic_mechanism=row["economic_mechanism"],
+            primary_regime=dominant_regime,
+            horizon_bars=horizon,
+            quality_score=oos_ic,
+            novelty_score=float(row.get("novelty_score") or 0.5),
+            rank_ic=float(holdout_metrics.get("rank_ic") or 0.0),
+            net_return=net_ret,
+            metadata={"direction": row["direction"], "passed_holdout": bool(holdout_metrics["passed"])},
+        )
+
+    return {
+        "status": "COMPLETE",
+        "algorithm_version": VERSION + 1,
+        "dataset_id": dataset["dataset_id"],
+        "horizon_bars": horizon,
+        "holdout_start_index": split,
+        "llm_seeds_accepted": accepted_llm_seeds,
+        "llm_seeds_rejected": rejected_llm_seeds,
+        "candidates": candidates_out,
+        "qd_archive": qd.snapshot(),
+    }
