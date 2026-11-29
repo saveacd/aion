@@ -352,3 +352,92 @@ async def analyze(
         "interval": payload.interval,
         "note": "分析在后台运行，结果通过 GET /api/v1/agents/runs/{run_id} 获取；本接口不会下单。",
     }
+
+
+class ArenaCycleRequest(AionModel):
+    symbol: str = Field(min_length=3, max_length=32, pattern=r"^[A-Za-z0-9]{3,32}$")
+    interval: str = Field(default="15m", pattern=r"^(1m|3m|5m|15m|30m|1h|2h|4h|6h|8h|12h|1d|3d|1w)$")
+    horizon_bars: int = Field(default=4, ge=1, le=64)
+
+
+@router.get("/research-network")
+async def research_network_topology(_user: CurrentUser) -> dict[str, Any]:
+    """Return the three-department specialist roster and six heterogeneous research labs."""
+    from aion.agents.research_network import ROLE_REGISTRY, SIX_RESEARCH_LABS
+
+    return {
+        "departments": {
+            dept: [
+                {
+                    "role": spec.role,
+                    "task_category": spec.task_category,
+                    "laboratory": spec.laboratory,
+                    "permissions": sorted(p.value for p in spec.permissions),
+                }
+                for spec in ROLE_REGISTRY.values()
+                if spec.department.value == dept
+            ]
+            for dept in ("research", "validation", "execution_management")
+        },
+        "laboratories": [
+            {
+                "lab_id": lab.lab_id,
+                "title": lab.title,
+                "economic_mechanism": lab.economic_mechanism,
+                "allowed_leaves": list(lab.allowed_leaves),
+                "allowed_operators": list(lab.allowed_operators),
+                "allowed_lookbacks": list(lab.allowed_lookbacks),
+                "paradigm": lab.paradigm,
+            }
+            for lab in SIX_RESEARCH_LABS.values()
+        ],
+    }
+
+
+@router.post("/research-network/arena")
+async def run_research_arena(
+    payload: ArenaCycleRequest,
+    user: CurrentUser,
+    db: DbSession,
+) -> dict[str, Any]:
+    """Execute one isolated blind-submission research cycle across the six labs
+    and record results in the Research Lineage Graph.
+    """
+    from aion.agents.research_network import run_blind_arena_cycle
+    from aion.services.factor_service import freeze_research_dataset
+    from aion.services.research_lineage import list_failed_fingerprints, persist_arena_lineage
+
+    sym = payload.symbol.upper()
+    now = dt.datetime.now(dt.UTC)
+    dataset = await freeze_research_dataset(db, sym, payload.interval, now)
+    failed = await list_failed_fingerprints(db, user_id=user.id, symbol=sym)
+    report = await asyncio.to_thread(
+        run_blind_arena_cycle,
+        dataset,
+        horizon_bars=payload.horizon_bars,
+        failed_fingerprints=failed,
+    )
+    if report.get("status") == "COMPLETED":
+        lineage_counts = await persist_arena_lineage(
+            db,
+            user_id=user.id,
+            symbol=sym,
+            dataset_id=dataset["dataset_id"],
+            arena_report=report,
+        )
+        await db.commit()
+        report["lineage_recorded"] = lineage_counts
+    return report
+
+
+@router.get("/lineage")
+async def get_research_lineage(
+    user: CurrentUser,
+    db: DbSession,
+    symbol: Annotated[str | None, Query(max_length=32)] = None,
+    limit: Annotated[int, Query(ge=1, le=500)] = 200,
+) -> dict[str, Any]:
+    """Return the user's Research Lineage Graph and archived failed hypotheses."""
+    from aion.services.research_lineage import query_lineage_graph
+
+    return await query_lineage_graph(db, user_id=user.id, symbol=symbol, limit=limit)

@@ -373,11 +373,148 @@ async def performance_report(db: AsyncSession, user_id: uuid.UUID) -> dict[str, 
     }
 
 
+async def attribute_outcomes_and_spawn_research(
+    db: AsyncSession,
+    *,
+    user_id: uuid.UUID,
+    symbol: str | None = None,
+    interval: str = "15m",
+    horizon_bars: int = 8,
+    min_regime_samples: int = 3,
+) -> dict[str, Any]:
+    """Decompose realized TradeOutcomes by (symbol, regime, exit_reason), detect
+    negative-expectancy regimes, record Research Lineage Graph attribution nodes,
+    and enqueue idempotent autonomous FactorResearchTasks (v2.18-B).
+    """
+    from aion.models.research import FactorResearchTask
+    from aion.services.research_lineage import link_lineage_nodes, upsert_lineage_node
+
+    stmt = select(TradeOutcome).where(TradeOutcome.user_id == user_id)
+    if symbol:
+        stmt = stmt.where(TradeOutcome.symbol == symbol.upper())
+    rows = (await db.execute(stmt.order_by(TradeOutcome.closed_at.desc()).limit(200))).scalars().all()
+
+    buckets: dict[tuple[str, str], dict[str, Any]] = {}
+    for o in rows:
+        sym = o.symbol.upper()
+        reg = str(o.regime or "UNKNOWN").upper()
+        b = buckets.setdefault(
+            (sym, reg),
+            {"symbol": sym, "regime": reg, "trades": 0, "wins": 0, "pnl_usd": D("0"), "r_sum": 0.0, "r_count": 0, "stop_outs": 0},
+        )
+        b["trades"] += 1
+        pnl = D(o.pnl_usd)
+        b["pnl_usd"] += pnl
+        if pnl > 0:
+            b["wins"] += 1
+        if str(o.exit_reason).upper() in {"SL", "STOP_LOSS"}:
+            b["stop_outs"] += 1
+        if o.r_multiple is not None:
+            b["r_sum"] += float(o.r_multiple)
+            b["r_count"] += 1
+
+    today = utcnow().date().isoformat()
+    attribution_items: list[dict[str, Any]] = []
+    spawned_tasks: list[str] = []
+
+    for (sym, reg), b in sorted(buckets.items()):
+        trades_n = b["trades"]
+        avg_r = (b["r_sum"] / b["r_count"]) if b["r_count"] > 0 else 0.0
+        win_rate_val = b["wins"] / trades_n if trades_n > 0 else 0.0
+        stop_out_rate = b["stop_outs"] / trades_n if trades_n > 0 else 0.0
+        degraded = trades_n >= min_regime_samples and (b["pnl_usd"] < 0 or avg_r < 0.0)
+
+        item = {
+            "symbol": sym,
+            "regime": reg,
+            "trades": trades_n,
+            "win_rate": round(win_rate_val, 4),
+            "net_pnl_usd": str(b["pnl_usd"]),
+            "avg_r_multiple": round(avg_r, 4),
+            "stop_out_rate": round(stop_out_rate, 4),
+            "decay_detected": degraded,
+            "spawned_research_task_id": None,
+        }
+
+        if degraded:
+            target_lab = (
+                "contrarian_adversarial_lab"
+                if stop_out_rate >= 0.60
+                else ("behavioral_sentiment_lab" if reg == "RANGING" else "microstructure_orderflow_lab")
+            )
+            attr_node = await upsert_lineage_node(
+                db,
+                user_id=user_id,
+                node_type="ATTRIBUTION",
+                ref_key=f"attr:{today}:{sym}:{reg}",
+                symbol=sym,
+                laboratory=target_lab,
+                agent_role="trade_postmortem_reviewer",
+                status="DECAY_DETECTED",
+                title=f"Trade Attribution Decay: {sym} in {reg}",
+                payload=item,
+            )
+            hyp_node = await upsert_lineage_node(
+                db,
+                user_id=user_id,
+                node_type="HYPOTHESIS",
+                ref_key=f"hyp:re_research:{today}:{sym}:{reg}",
+                symbol=sym,
+                laboratory=target_lab,
+                agent_role="contrarian_researcher",
+                status="QUEUED",
+                title=f"Spawned Re-Research for {sym} ({reg} negative expectancy)",
+                payload={"trigger": "trade_attribution_decay", "target_laboratory": target_lab},
+            )
+            await link_lineage_nodes(
+                db,
+                user_id=user_id,
+                source_node_id=attr_node.id,
+                target_node_id=hyp_node.id,
+                relation="SPAWNED_HYPOTHESIS",
+            )
+
+            idem_key = f"attribution:{today}:{sym}:{reg}:{interval}"
+            existing_task = await db.scalar(
+                select(FactorResearchTask).where(
+                    FactorResearchTask.user_id == user_id,
+                    FactorResearchTask.idempotency_key == idem_key,
+                )
+            )
+            if existing_task is None:
+                new_task = FactorResearchTask(
+                    user_id=user_id,
+                    symbol=sym,
+                    interval=interval,
+                    horizon_bars=horizon_bars,
+                    idempotency_key=idem_key,
+                    status="QUEUED",
+                    attempts=0,
+                    result={"trigger": "trade_attribution", "regime": reg, "target_lab": target_lab},
+                )
+                db.add(new_task)
+                await db.flush()
+                item["spawned_research_task_id"] = str(new_task.id)
+                spawned_tasks.append(str(new_task.id))
+            else:
+                item["spawned_research_task_id"] = str(existing_task.id)
+
+        attribution_items.append(item)
+
+    await db.commit()
+    return {
+        "evaluated_outcomes": len(rows),
+        "buckets": attribution_items,
+        "spawned_task_ids": spawned_tasks,
+    }
+
+
 __all__ = [
     "ACTIVE_LESSONS_FOR_PROMPT",
     "LESSON_DISTILL_THRESHOLD",
     "MAX_HOLDING_HOURS",
     "RECENT_OUTCOMES_FOR_PROMPT",
+    "attribute_outcomes_and_spawn_research",
     "build_learning_context",
     "close_due_positions_and_record",
     "maybe_distill_lessons",

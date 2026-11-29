@@ -166,3 +166,47 @@ class FactorQDArchiveEntry(OwnedMixin, UUIDPrimaryKey, CreatedAt, Base):
         PGUUID(as_uuid=True), ForeignKey("factor_records.id", ondelete="SET NULL")
     )
     details: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False, default=dict)
+
+
+class ResearchLineageNode(OwnedMixin, UUIDPrimaryKey, CreatedAt, Base):
+    """Directed acyclic graph node for long-term research lineage & failed hypotheses (v2.18-B)."""
+
+    __tablename__ = "research_lineage_nodes"
+    __table_args__ = (
+        UniqueConstraint("user_id", "node_type", "ref_key", name="uq_research_lineage_node_ref"),
+        Index("ix_research_lineage_type_symbol", "node_type", "symbol"),
+    )
+
+    node_type: Mapped[str] = mapped_column(String(32), nullable=False)
+    ref_key: Mapped[str] = mapped_column(String(128), nullable=False)
+    symbol: Mapped[str | None] = mapped_column(String(32))
+    laboratory: Mapped[str | None] = mapped_column(String(64))
+    agent_role: Mapped[str | None] = mapped_column(String(64))
+    status: Mapped[str] = mapped_column(String(24), nullable=False, default="ACTIVE")
+    title: Mapped[str] = mapped_column(String(240), nullable=False)
+    payload: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False, default=dict)
+
+
+class ResearchLineageEdge(OwnedMixin, UUIDPrimaryKey, CreatedAt, Base):
+    """Causal lineage link: Hypothesis -> Dataset -> Experiment -> Factor/Strategy -> Outcome (v2.18-B)."""
+
+    __tablename__ = "research_lineage_edges"
+    __table_args__ = (
+        UniqueConstraint(
+            "source_node_id", "target_node_id", "relation", name="uq_research_lineage_edge"
+        ),
+        Index("ix_research_lineage_edge_src_tgt", "source_node_id", "target_node_id"),
+    )
+
+    source_node_id: Mapped[uuid.UUID] = mapped_column(
+        PGUUID(as_uuid=True),
+        ForeignKey("research_lineage_nodes.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    target_node_id: Mapped[uuid.UUID] = mapped_column(
+        PGUUID(as_uuid=True),
+        ForeignKey("research_lineage_nodes.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    relation: Mapped[str] = mapped_column(String(32), nullable=False)
+    metadata_json: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False, default=dict)

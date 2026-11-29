@@ -84,4 +84,16 @@ async def get_performance(user: CurrentUser, db: DbSession):
     return PerformanceReport(**report)
 
 
+@router.post("/attribution")
+async def trigger_trade_attribution(
+    user: CurrentUser,
+    db: DbSession,
+    symbol: str | None = Query(default=None, max_length=32),
+) -> dict[str, Any]:
+    """Run quantitative trade attribution and spawn re-research tasks on decayed regimes."""
+    from aion.services.learning import attribute_outcomes_and_spawn_research
+
+    return await attribute_outcomes_and_spawn_research(db, user_id=user.id, symbol=symbol)
+
+
 __all__ = ["router"]
