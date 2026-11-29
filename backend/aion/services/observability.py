@@ -60,37 +60,65 @@ async def collect_business_metrics(db: AsyncSession) -> dict[str, Any]:
             stmt = stmt.where(cond)
         return int((await db.execute(stmt)).scalar_one() or 0)
 
+    window_24h = now - dt.timedelta(hours=24)
     orders_total = await _count(Order)
     orders_rejected = await _count(Order, Order.status == "REJECTED")
-    orders_unknown = await _count(Order, Order.status == "UNKNOWN")
-    rejection_rate = (orders_rejected / orders_total) if orders_total > 0 else 0.0
-
-    unprotected_live = await _count(
-        LivePosition,
-        LivePosition.status == "OPEN",
-        LivePosition.sl_order_id.is_(None),
+    orders_24h_total = await _count(Order, Order.created_at >= window_24h)
+    orders_24h_rejected = await _count(
+        Order, Order.created_at >= window_24h, Order.status == "REJECTED"
     )
+    orders_unknown = await _count(Order, Order.status == "UNKNOWN")
+    rejection_rate_24h = (orders_24h_rejected / orders_24h_total) if orders_24h_total > 0 else 0.0
+    rejection_rate = rejection_rate_24h if orders_24h_total > 0 else (
+        (orders_rejected / orders_total) if orders_total > 0 else 0.0
+    )
+
+    # Check BOTH missing sl_order_id AND canceled/rejected/expired SL orders (A18).
+    active_sl_statuses = ("NEW", "PARTIALLY_FILLED", "PENDING", "OPEN", "ACCEPTED")
+    unprotected_stmt = (
+        select(func.count())
+        .select_from(LivePosition)
+        .outerjoin(Order, LivePosition.sl_order_id == Order.id)
+        .where(
+            LivePosition.status == "OPEN",
+            (LivePosition.sl_order_id.is_(None))
+            | (Order.id.is_(None))
+            | (Order.status.notin_(active_sl_statuses)),
+        )
+    )
+    unprotected_live = int((await db.execute(unprotected_stmt)).scalar_one() or 0)
     blocking_reconcile = await _count(
         ReconciliationRun,
         ReconciliationRun.blocking.is_(True),
         ReconciliationRun.resolved.is_(False),
     )
 
-    latest_market_ts = await db.scalar(select(func.max(MarketSnapshot.captured_at)))
-    if latest_market_ts is not None:
-        ts_aware = (
-            latest_market_ts
-            if latest_market_ts.tzinfo is not None
-            else latest_market_ts.replace(tzinfo=dt.UTC)
+    # Per-symbol staleness so one fresh symbol cannot mask another stale symbol (A18).
+    per_sym_rows = (
+        await db.execute(
+            select(MarketSnapshot.symbol, func.max(MarketSnapshot.captured_at)).group_by(
+                MarketSnapshot.symbol
+            )
         )
-        market_staleness = max(0.0, (now - ts_aware).total_seconds())
-    else:
-        market_staleness = -1.0
+    ).all()
+    market_staleness_by_symbol: dict[str, float] = {}
+    for sym, latest_ts in per_sym_rows:
+        if latest_ts is None:
+            continue
+        ts_aware = latest_ts if latest_ts.tzinfo is not None else latest_ts.replace(tzinfo=dt.UTC)
+        market_staleness_by_symbol[str(sym)] = round(max(0.0, (now - ts_aware).total_seconds()), 2)
+    market_staleness = max(market_staleness_by_symbol.values()) if market_staleness_by_symbol else -1.0
 
     model_calls_total = await _count(ModelCall)
     model_errors_total = await _count(ModelCall, ModelCall.status != "OK")
     total_cost_raw = await db.scalar(select(func.coalesce(func.sum(ModelCall.cost_usd), Decimal("0"))))
     model_cost_usd = float(total_cost_raw or 0.0)
+    cost_24h_raw = await db.scalar(
+        select(func.coalesce(func.sum(ModelCall.cost_usd), Decimal("0"))).where(
+            ModelCall.created_at >= window_24h
+        )
+    )
+    model_cost_usd_24h = float(cost_24h_raw or 0.0)
 
     research_queued = await _count(FactorResearchTask, FactorResearchTask.status == "QUEUED")
     research_failed = await _count(FactorResearchTask, FactorResearchTask.status == "FAILED")
@@ -129,16 +157,22 @@ async def collect_business_metrics(db: AsyncSession) -> dict[str, Any]:
         "paper_positions_open": await _count(PaperPosition, PaperPosition.status == "OPEN"),
         "orders_total": orders_total,
         "orders_rejected_total": orders_rejected,
+        "orders_24h_total": orders_24h_total,
+        "orders_24h_rejected": orders_24h_rejected,
+        "order_rejection_rate_24h": round(rejection_rate_24h, 6),
         "orders_unknown_open": orders_unknown,
         "order_rejection_rate": round(rejection_rate, 6),
         "order_slippage_bps_mean": round(slippage_mean_bps, 4),
         "reconciliation_blocking_runs": blocking_reconcile,
         "trade_outcomes_total": await _count(TradeOutcome),
         "market_staleness_seconds": round(market_staleness, 2),
+        "market_staleness_max_seconds": round(market_staleness, 2),
+        "market_staleness_by_symbol": market_staleness_by_symbol,
         "market_candle_revisions_total": candle_revisions,
         "model_calls_total": model_calls_total,
         "model_errors_total": model_errors_total,
         "model_cost_usd_total": round(model_cost_usd, 6),
+        "model_cost_usd_24h": round(model_cost_usd_24h, 6),
         "research_tasks_queued": research_queued,
         "research_tasks_failed": research_failed,
         **host,
@@ -153,6 +187,8 @@ def format_prometheus_exposition(metrics_map: Mapping[str, float | int]) -> str:
         "aion_up 1",
     ]
     for key, val in sorted(metrics_map.items()):
+        if isinstance(val, Mapping):
+            continue
         metric_name = f"aion_{key}"
         lines.append(f"# TYPE {metric_name} gauge")
         lines.append(f"{metric_name} {val}")
@@ -194,22 +230,47 @@ def evaluate_production_alerts(
             "value": metrics_map["orders_unknown_open"],
         })
 
-    staleness = float(metrics_map.get("market_staleness_seconds", -1.0))
-    if staleness > max_staleness_seconds:
+    staleness = float(
+        metrics_map.get("market_staleness_max_seconds", metrics_map.get("market_staleness_seconds", -1.0))
+    )
+    by_symbol_staleness = metrics_map.get("market_staleness_by_symbol")
+    stale_symbols = (
+        [sym for sym, age in by_symbol_staleness.items() if float(age) > max_staleness_seconds]
+        if isinstance(by_symbol_staleness, Mapping)
+        else []
+    )
+    if staleness < 0:
+        alerts.append({
+            "code": "STALE_MARKET_FEED",
+            "severity": "CRITICAL",
+            "message": "No market snapshots available; market feed unverified.",
+            "value": staleness,
+        })
+    elif staleness > max_staleness_seconds or stale_symbols:
         alerts.append({
             "code": "STALE_MARKET_FEED",
             "severity": "WARN",
             "message": f"Market snapshot age {staleness:.1f}s exceeds {max_staleness_seconds:.0f}s.",
             "value": staleness,
+            **({"stale_symbols": stale_symbols} if stale_symbols else {}),
         })
 
-    orders_n = int(metrics_map.get("orders_total", 0))
-    rej_rate = float(metrics_map.get("order_rejection_rate", 0.0))
+    # Prefer rolling 24h order window when available (A18).
+    orders_n = int(
+        metrics_map["orders_24h_total"]
+        if "orders_24h_total" in metrics_map
+        else metrics_map.get("orders_total", 0)
+    )
+    rej_rate = float(
+        metrics_map["order_rejection_rate_24h"]
+        if "order_rejection_rate_24h" in metrics_map
+        else metrics_map.get("order_rejection_rate", 0.0)
+    )
     if orders_n >= 10 and rej_rate >= max_rejection_rate:
         alerts.append({
             "code": "HIGH_ORDER_REJECTION_RATE",
             "severity": "WARN",
-            "message": f"Order rejection rate {rej_rate:.1%} exceeds {max_rejection_rate:.0%}.",
+            "message": f"Rolling 24h order rejection rate {rej_rate:.1%} exceeds {max_rejection_rate:.0%}.",
             "value": rej_rate,
         })
 
@@ -222,12 +283,17 @@ def evaluate_production_alerts(
             "value": slip_bps,
         })
 
-    cost = float(metrics_map.get("model_cost_usd_total", 0.0))
+    # Prefer rolling 24h model spend over all-time cumulative cost (A18).
+    cost = float(
+        metrics_map["model_cost_usd_24h"]
+        if "model_cost_usd_24h" in metrics_map
+        else metrics_map.get("model_cost_usd_total", 0.0)
+    )
     if cost >= daily_model_budget_warn_usd:
         alerts.append({
             "code": "MODEL_COST_THRESHOLD_EXCEEDED",
             "severity": "WARN",
-            "message": f"Cumulative model spend ${cost:.2f} reached alert threshold.",
+            "message": f"Rolling 24h model spend ${cost:.2f} reached daily budget alert threshold.",
             "value": cost,
         })
 

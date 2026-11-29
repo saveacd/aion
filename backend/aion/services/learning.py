@@ -378,14 +378,19 @@ async def attribute_outcomes_and_spawn_research(
     *,
     user_id: uuid.UUID,
     symbol: str | None = None,
+    mode: str | None = None,
     interval: str = "15m",
     horizon_bars: int = 8,
     min_regime_samples: int = 3,
 ) -> dict[str, Any]:
-    """Decompose realized TradeOutcomes by (symbol, regime, exit_reason), detect
-    negative-expectancy regimes, record Research Lineage Graph attribution nodes,
-    and enqueue idempotent autonomous FactorResearchTasks (v2.18-B).
+    """Decompose realized TradeOutcomes by (mode, strategy_ref, symbol, regime),
+    detect negative-expectancy regimes, record Research Lineage Graph attribution
+    nodes, and atomically enqueue evidence-keyed FactorResearchTasks (A16, A17).
     """
+    import hashlib
+
+    from sqlalchemy.dialects.postgresql import insert as pg_insert
+
     from aion.models.research import FactorResearchTask
     from aion.services.research_lineage import link_lineage_nodes, upsert_lineage_node
 
@@ -394,15 +399,51 @@ async def attribute_outcomes_and_spawn_research(
         stmt = stmt.where(TradeOutcome.symbol == symbol.upper())
     rows = (await db.execute(stmt.order_by(TradeOutcome.closed_at.desc()).limit(200))).scalars().all()
 
-    buckets: dict[tuple[str, str], dict[str, Any]] = {}
+    def _outcome_mode(o: Any) -> str:
+        raw = getattr(o, "mode", None) or getattr(o, "execution_mode", None)
+        if raw:
+            return str(raw).upper()
+        # Distinguish live vs paper outcomes when position_id vs live_position_id is present.
+        if getattr(o, "live_position_id", None) is not None:
+            return "LIVE"
+        return "PAPER"
+
+    def _outcome_strategy_ref(o: Any) -> str:
+        ver = getattr(o, "strategy_version_id", None)
+        if ver is not None:
+            return f"ver:{ver}"
+        sid = getattr(o, "strategy_id", None)
+        if sid is not None:
+            return f"strat:{sid}"
+        return "unassigned"
+
+    mode_filter = mode.upper() if mode else None
+    buckets: dict[tuple[str, str, str, str], dict[str, Any]] = {}
     for o in rows:
+        o_mode = _outcome_mode(o)
+        if mode_filter and o_mode != mode_filter:
+            continue
+        s_ref = _outcome_strategy_ref(o)
         sym = o.symbol.upper()
         reg = str(o.regime or "UNKNOWN").upper()
         b = buckets.setdefault(
-            (sym, reg),
-            {"symbol": sym, "regime": reg, "trades": 0, "wins": 0, "pnl_usd": D("0"), "r_sum": 0.0, "r_count": 0, "stop_outs": 0},
+            (o_mode, s_ref, sym, reg),
+            {
+                "mode": o_mode,
+                "strategy_ref": s_ref,
+                "symbol": sym,
+                "regime": reg,
+                "trades": 0,
+                "wins": 0,
+                "pnl_usd": D("0"),
+                "r_sum": 0.0,
+                "r_count": 0,
+                "stop_outs": 0,
+                "outcome_ids": [],
+            },
         )
         b["trades"] += 1
+        b["outcome_ids"].append(str(o.id))
         pnl = D(o.pnl_usd)
         b["pnl_usd"] += pnl
         if pnl > 0:
@@ -413,20 +454,26 @@ async def attribute_outcomes_and_spawn_research(
             b["r_sum"] += float(o.r_multiple)
             b["r_count"] += 1
 
-    today = utcnow().date().isoformat()
     attribution_items: list[dict[str, Any]] = []
     spawned_tasks: list[str] = []
 
-    for (sym, reg), b in sorted(buckets.items()):
+    for (o_mode, s_ref, sym, reg), b in sorted(buckets.items()):
         trades_n = b["trades"]
         avg_r = (b["r_sum"] / b["r_count"]) if b["r_count"] > 0 else 0.0
         win_rate_val = b["wins"] / trades_n if trades_n > 0 else 0.0
         stop_out_rate = b["stop_outs"] / trades_n if trades_n > 0 else 0.0
         degraded = trades_n >= min_regime_samples and (b["pnl_usd"] < 0 or avg_r < 0.0)
+        # Evidence-batch fingerprint prevents cross-day duplicate re-enqueueing (A16).
+        evidence_hash = hashlib.sha256(
+            "|".join(sorted(b["outcome_ids"])).encode("utf-8")
+        ).hexdigest()[:16]
 
         item = {
+            "mode": o_mode,
+            "strategy_ref": s_ref,
             "symbol": sym,
             "regime": reg,
+            "evidence_hash": evidence_hash,
             "trades": trades_n,
             "win_rate": round(win_rate_val, 4),
             "net_pnl_usd": str(b["pnl_usd"]),
@@ -446,25 +493,29 @@ async def attribute_outcomes_and_spawn_research(
                 db,
                 user_id=user_id,
                 node_type="ATTRIBUTION",
-                ref_key=f"attr:{today}:{sym}:{reg}",
+                ref_key=f"attr:{o_mode}:{s_ref}:{sym}:{reg}:{evidence_hash}",
                 symbol=sym,
                 laboratory=target_lab,
                 agent_role="trade_postmortem_reviewer",
                 status="DECAY_DETECTED",
-                title=f"Trade Attribution Decay: {sym} in {reg}",
+                title=f"Trade Attribution Decay: {sym} ({o_mode}) in {reg}",
                 payload=item,
             )
             hyp_node = await upsert_lineage_node(
                 db,
                 user_id=user_id,
                 node_type="HYPOTHESIS",
-                ref_key=f"hyp:re_research:{today}:{sym}:{reg}",
+                ref_key=f"hyp:re_research:{o_mode}:{s_ref}:{sym}:{reg}:{evidence_hash}",
                 symbol=sym,
                 laboratory=target_lab,
                 agent_role="contrarian_researcher",
                 status="QUEUED",
-                title=f"Spawned Re-Research for {sym} ({reg} negative expectancy)",
-                payload={"trigger": "trade_attribution_decay", "target_laboratory": target_lab},
+                title=f"Spawned Re-Research for {sym} ({o_mode}/{reg} negative expectancy)",
+                payload={
+                    "trigger": "trade_attribution_decay",
+                    "target_laboratory": target_lab,
+                    "evidence_hash": evidence_hash,
+                },
             )
             await link_lineage_nodes(
                 db,
@@ -474,30 +525,44 @@ async def attribute_outcomes_and_spawn_research(
                 relation="SPAWNED_HYPOTHESIS",
             )
 
-            idem_key = f"attribution:{today}:{sym}:{reg}:{interval}"
-            existing_task = await db.scalar(
-                select(FactorResearchTask).where(
-                    FactorResearchTask.user_id == user_id,
-                    FactorResearchTask.idempotency_key == idem_key,
+            idem_key = f"attribution:{o_mode}:{s_ref}:{sym}:{reg}:{interval}:{evidence_hash}"[:128]
+            new_task_id = uuid.uuid4()
+            ins = pg_insert(FactorResearchTask).values(
+                id=new_task_id,
+                user_id=user_id,
+                symbol=sym,
+                interval=interval,
+                horizon_bars=horizon_bars,
+                idempotency_key=idem_key,
+                status="QUEUED",
+                attempts=0,
+                result={
+                    "trigger": "trade_attribution",
+                    "mode": o_mode,
+                    "strategy_ref": s_ref,
+                    "regime": reg,
+                    "target_lab": target_lab,
+                    "evidence_hash": evidence_hash,
+                },
+            )
+            res = await db.execute(
+                ins.on_conflict_do_nothing(
+                    index_elements=[FactorResearchTask.user_id, FactorResearchTask.idempotency_key]
                 )
             )
-            if existing_task is None:
-                new_task = FactorResearchTask(
-                    user_id=user_id,
-                    symbol=sym,
-                    interval=interval,
-                    horizon_bars=horizon_bars,
-                    idempotency_key=idem_key,
-                    status="QUEUED",
-                    attempts=0,
-                    result={"trigger": "trade_attribution", "regime": reg, "target_lab": target_lab},
-                )
-                db.add(new_task)
-                await db.flush()
-                item["spawned_research_task_id"] = str(new_task.id)
-                spawned_tasks.append(str(new_task.id))
+            inserted = int(getattr(res, "rowcount", 0) or 0) > 0
+            if inserted:
+                item["spawned_research_task_id"] = str(new_task_id)
+                spawned_tasks.append(str(new_task_id))
             else:
-                item["spawned_research_task_id"] = str(existing_task.id)
+                existing_task = await db.scalar(
+                    select(FactorResearchTask).where(
+                        FactorResearchTask.user_id == user_id,
+                        FactorResearchTask.idempotency_key == idem_key,
+                    )
+                )
+                if existing_task is not None:
+                    item["spawned_research_task_id"] = str(existing_task.id)
 
         attribution_items.append(item)
 

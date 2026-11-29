@@ -32,41 +32,60 @@ async def upsert_lineage_node(
     status: str = "ACTIVE",
     payload: Mapping[str, Any] | None = None,
 ) -> ResearchLineageNode:
-    """Create or update a ResearchLineageNode scoped to ``user_id``."""
-    existing = await db.scalar(
-        select(ResearchLineageNode).where(
-            ResearchLineageNode.user_id == user_id,
-            ResearchLineageNode.node_type == node_type,
-            ResearchLineageNode.ref_key == ref_key,
-        )
-    )
-    if existing is not None:
-        existing.status = status
-        existing.title = title[:240]
-        if symbol:
-            existing.symbol = symbol.upper()
-        if laboratory:
-            existing.laboratory = laboratory
-        if agent_role:
-            existing.agent_role = agent_role
-        if payload is not None:
-            existing.payload = {**(existing.payload or {}), **dict(payload)}
-        await db.flush()
-        return existing
+    """Atomically create or update a ResearchLineageNode scoped to ``user_id`` (A17).
 
-    node = ResearchLineageNode(
+    Uses PostgreSQL ``INSERT ... ON CONFLICT DO UPDATE`` so concurrent workers
+    submitting the same node key never fail on unique-constraint races.
+    """
+    norm_ref = ref_key[:128]
+    norm_sym = symbol.upper() if symbol else None
+    norm_title = title[:240]
+    payload_dict = dict(payload or {})
+
+    stmt = pg_insert(ResearchLineageNode).values(
+        id=uuid.uuid4(),
         user_id=user_id,
         node_type=node_type,
-        ref_key=ref_key[:128],
-        symbol=symbol.upper() if symbol else None,
+        ref_key=norm_ref,
+        symbol=norm_sym,
         laboratory=laboratory,
         agent_role=agent_role,
         status=status,
-        title=title[:240],
-        payload=dict(payload or {}),
+        title=norm_title,
+        payload=payload_dict,
     )
-    db.add(node)
-    await db.flush()
+    update_cols: dict[str, Any] = {
+        "status": stmt.excluded.status,
+        "title": stmt.excluded.title,
+    }
+    if norm_sym is not None:
+        update_cols["symbol"] = stmt.excluded.symbol
+    if laboratory is not None:
+        update_cols["laboratory"] = stmt.excluded.laboratory
+    if agent_role is not None:
+        update_cols["agent_role"] = stmt.excluded.agent_role
+    if payload is not None:
+        update_cols["payload"] = stmt.excluded.payload
+
+    await db.execute(
+        stmt.on_conflict_do_update(
+            index_elements=[
+                ResearchLineageNode.user_id,
+                ResearchLineageNode.node_type,
+                ResearchLineageNode.ref_key,
+            ],
+            set_=update_cols,
+        )
+    )
+    node = await db.scalar(
+        select(ResearchLineageNode).where(
+            ResearchLineageNode.user_id == user_id,
+            ResearchLineageNode.node_type == node_type,
+            ResearchLineageNode.ref_key == norm_ref,
+        )
+    )
+    if node is None:
+        raise RuntimeError(f"failed to load upserted lineage node {node_type}:{norm_ref}")
     return node
 
 
