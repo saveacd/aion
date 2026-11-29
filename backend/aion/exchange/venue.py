@@ -1,5 +1,5 @@
-"""Multi-market venue adapter contract, strategy risk-budget isolation, and
-market-level circuit isolation (PHASE 08 — v2.21).
+"""Multi-market venue adapter contract, shared market-level circuit isolation,
+and conserved multi-strategy risk-budget ledger (PHASE 08 — v2.21, A05 & A06).
 
 Preserves the existing ``BinanceFuturesClient`` integration intact (§0.2) by
 wrapping it behind the ``ExchangeVenueAdapter`` protocol while enabling clean
@@ -9,15 +9,19 @@ research, strategy, or risk modules.
 
 from __future__ import annotations
 
+import datetime as dt
+import json
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from decimal import Decimal
+from decimal import ROUND_DOWN, Decimal
 from enum import StrEnum
 from typing import Any, Protocol
 
 from aion.exchange.symbols import SymbolRules
 
 D = Decimal
+_VENUE_ISOLATION_PREFIX = "venue.isolation."
+_BUDGET_LEDGER_KEY = "venue.budget_ledger"
 
 
 class MarketKind(StrEnum):
@@ -134,6 +138,15 @@ class MarketRiskIsolationRegistry:
             "binance_spot": VenueHealthState("binance_spot"),
         }
 
+    def load_states(self, states: Mapping[str, VenueHealthState]) -> None:
+        for vid, st in states.items():
+            self._venues[vid] = VenueHealthState(
+                venue_id=vid,
+                isolated=bool(st.isolated),
+                reason=st.reason,
+                consecutive_errors=int(st.consecutive_errors),
+            )
+
     def record_venue_error(self, venue_id: str, reason: str) -> VenueHealthState:
         state = self._venues.setdefault(venue_id, VenueHealthState(venue_id))
         state.consecutive_errors += 1
@@ -169,6 +182,126 @@ class MarketRiskIsolationRegistry:
         ]
 
 
+# ---------------------------------------------------------------------------
+# Shared persistent venue isolation (A05): DB-backed so multi-worker & restarts
+# share identical circuit state and entry risk evaluation enforces it directly.
+# ---------------------------------------------------------------------------
+
+
+def _isolation_key(venue_id: str) -> str:
+    return f"{_VENUE_ISOLATION_PREFIX}{venue_id.strip().lower()}"
+
+
+def _parse_isolation_row(venue_id: str, raw: str | None) -> VenueHealthState:
+    if not raw:
+        return VenueHealthState(venue_id)
+    try:
+        data = json.loads(raw)
+        return VenueHealthState(
+            venue_id=venue_id,
+            isolated=bool(data.get("isolated", False)),
+            reason=str(data["reason"]) if data.get("reason") else None,
+            consecutive_errors=int(data.get("consecutive_errors", 0)),
+        )
+    except (ValueError, TypeError, KeyError):
+        # Corrupt state fails closed for safety.
+        return VenueHealthState(venue_id, isolated=True, reason="CORRUPT_ISOLATION_STATE", consecutive_errors=3)
+
+
+async def load_venue_isolation_state(db: Any, venue_id: str) -> VenueHealthState:
+    from aion.models.auth import SystemSetting
+
+    row = await db.get(SystemSetting, _isolation_key(venue_id))
+    return _parse_isolation_row(venue_id, row.value if row is not None else None)
+
+
+async def load_all_venue_isolation_states(db: Any) -> dict[str, VenueHealthState]:
+    from sqlalchemy import select
+
+    from aion.models.auth import SystemSetting
+
+    states: dict[str, VenueHealthState] = {
+        vid: VenueHealthState(vid) for vid in DEFAULT_VENUE_ADAPTERS
+    }
+    rows = (
+        await db.execute(
+            select(SystemSetting).where(SystemSetting.key.like(f"{_VENUE_ISOLATION_PREFIX}%"))
+        )
+    ).scalars().all()
+    for row in rows:
+        vid = row.key[len(_VENUE_ISOLATION_PREFIX) :]
+        if vid:
+            states[vid] = _parse_isolation_row(vid, row.value)
+    return states
+
+
+async def save_venue_isolation_state(db: Any, state: VenueHealthState) -> VenueHealthState:
+    from aion.models.auth import SystemSetting
+
+    key = _isolation_key(state.venue_id)
+    payload = json.dumps(
+        {
+            "venue_id": state.venue_id,
+            "isolated": bool(state.isolated),
+            "reason": state.reason,
+            "consecutive_errors": int(state.consecutive_errors),
+            "updated_at": dt.datetime.now(dt.UTC).isoformat(),
+        },
+        separators=(",", ":"),
+    )
+    row = await db.get(SystemSetting, key)
+    if row is None:
+        row = SystemSetting(key=key, value=payload, is_secret=False)
+        db.add(row)
+    else:
+        row.value = payload
+    await db.flush()
+    return state
+
+
+async def set_shared_venue_isolation(
+    db: Any,
+    venue_id: str,
+    *,
+    isolated: bool,
+    reason: str | None = None,
+    error_threshold: int = 3,
+) -> VenueHealthState:
+    state = await load_venue_isolation_state(db, venue_id)
+    if isolated:
+        state.consecutive_errors = max(state.consecutive_errors + 1, error_threshold)
+        state.isolated = True
+        state.reason = reason or "MANUAL_ISOLATION"
+    else:
+        state.consecutive_errors = 0
+        state.isolated = False
+        state.reason = None
+    return await save_venue_isolation_state(db, state)
+
+
+async def can_open_new_risk_shared(db: Any, venue_id: str = "binance_usdm") -> tuple[bool, str | None]:
+    if venue_id not in DEFAULT_VENUE_ADAPTERS:
+        # Check persisted custom venues too; unknown venue fails closed.
+        state = await load_venue_isolation_state(db, venue_id)
+        if state.isolated:
+            return False, f"VENUE_ISOLATED:{state.reason or 'DEGRADED'}"
+        return False, "UNKNOWN_VENUE"
+    state = await load_venue_isolation_state(db, venue_id)
+    if state.isolated:
+        return False, f"VENUE_ISOLATED:{state.reason or 'DEGRADED'}"
+    return True, None
+
+
+# ---------------------------------------------------------------------------
+# Conserved multi-strategy budget allocation & atomic server-side ledger (A06)
+# ---------------------------------------------------------------------------
+
+
+def allocation_key(strategy_id: str, venue_id: str, symbol: str) -> str:
+    """Composite key preventing cross-market/cross-symbol overwrites (A06)."""
+    return f"{strategy_id}@{venue_id}:{symbol.strip().upper()}"
+
+
 @dataclass(frozen=True, slots=True)
 class StrategyBudgetRequest:
     strategy_id: str
@@ -188,39 +321,76 @@ def allocate_multi_strategy_budgets(
     existing_reserved_exposure_usd: Decimal = D("0"),
 ) -> dict[str, Any]:
     """Partition account exposure & loss budgets across parallel strategies with
-    STRICT conservation: ``sum(allocated_exposure) + existing_reserved <= account_max_exposure_usd``.
+    STRICT conservation (A06):
+      ``sum(allocated_exposure) + sum(current_exposure) + existing_reserved <= account_max_exposure_usd``
+      ``sum(allocated_daily_loss) <= account_daily_loss_limit_usd``
+    Uses ``ROUND_DOWN`` to prevent rounding over-allocation and composite
+    ``strategy_id@venue_id:symbol`` keys so cross-market allocations never collide.
     """
-    available_exposure = max(D("0"), account_max_exposure_usd - existing_reserved_exposure_usd)
-    if not requests or available_exposure <= 0 or account_daily_loss_limit_usd <= 0:
+    total_current_exposure = sum((max(D("0"), req.current_exposure_usd) for req in requests), D("0"))
+    available_exposure = max(
+        D("0"),
+        (account_max_exposure_usd - existing_reserved_exposure_usd - total_current_exposure).quantize(
+            D("0.01"), rounding=ROUND_DOWN
+        ),
+    )
+    available_daily_loss = max(
+        D("0"),
+        account_daily_loss_limit_usd.quantize(D("0.01"), rounding=ROUND_DOWN),
+    )
+
+    id_counts: dict[str, int] = {}
+    for req in requests:
+        id_counts[req.strategy_id] = id_counts.get(req.strategy_id, 0) + 1
+
+    def _display_key(req: StrategyBudgetRequest) -> str:
+        if id_counts.get(req.strategy_id, 0) > 1:
+            return allocation_key(req.strategy_id, req.venue_id, req.symbol)
+        return req.strategy_id
+
+    if not requests or available_exposure <= 0 or available_daily_loss <= 0:
         return {
             "account_max_exposure_usd": str(account_max_exposure_usd),
+            "existing_reserved_exposure_usd": str(existing_reserved_exposure_usd),
+            "total_current_exposure_usd": str(total_current_exposure),
             "available_exposure_usd": str(available_exposure),
-            "total_allocated_exposure_usd": "0",
-            "total_allocated_daily_loss_usd": "0",
+            "total_allocated_exposure_usd": "0.00",
+            "total_allocated_daily_loss_usd": "0.00",
             "allocations": {},
-            "blocked": {req.strategy_id: "NO_AVAILABLE_BUDGET" for req in requests},
+            "allocations_by_market": {},
+            "blocked": {_display_key(req): "NO_AVAILABLE_BUDGET" for req in requests},
         }
 
     eligible: list[StrategyBudgetRequest] = []
     blocked: dict[str, str] = {}
+    seen_keys: set[str] = set()
     for req in requests:
+        comp_key = allocation_key(req.strategy_id, req.venue_id, req.symbol)
+        disp_key = _display_key(req)
+        if comp_key in seen_keys:
+            blocked[f"{comp_key}#dup"] = "DUPLICATE_ALLOCATION_KEY"
+            continue
+        seen_keys.add(comp_key)
         if venue_registry is not None:
             ok, reason = venue_registry.can_open_new_risk(req.venue_id)
             if not ok:
-                blocked[req.strategy_id] = reason or "VENUE_ISOLATED"
+                blocked[disp_key] = reason or "VENUE_ISOLATED"
                 continue
         if req.requested_exposure_usd <= 0:
-            blocked[req.strategy_id] = "NON_POSITIVE_REQUEST"
+            blocked[disp_key] = "NON_POSITIVE_REQUEST"
             continue
         eligible.append(req)
 
     if not eligible:
         return {
             "account_max_exposure_usd": str(account_max_exposure_usd),
+            "existing_reserved_exposure_usd": str(existing_reserved_exposure_usd),
+            "total_current_exposure_usd": str(total_current_exposure),
             "available_exposure_usd": str(available_exposure),
-            "total_allocated_exposure_usd": "0",
-            "total_allocated_daily_loss_usd": "0",
+            "total_allocated_exposure_usd": "0.00",
+            "total_allocated_daily_loss_usd": "0.00",
             "allocations": {},
+            "allocations_by_market": {},
             "blocked": blocked,
         }
 
@@ -228,32 +398,140 @@ def allocate_multi_strategy_budgets(
     weight_sum = D(str(sum(weights)))
 
     allocations: dict[str, dict[str, str]] = {}
-    total_exp = D("0")
-    total_loss = D("0")
+    allocations_by_market: dict[str, dict[str, str]] = {}
+    total_exp = D("0.00")
+    total_loss = D("0.00")
+    remaining_exp = available_exposure
+    remaining_loss = available_daily_loss
 
     for req, w in zip(eligible, weights, strict=True):
+        comp_key = allocation_key(req.strategy_id, req.venue_id, req.symbol)
+        disp_key = _display_key(req)
         share = D(str(w)) / weight_sum
-        cap_slice = (available_exposure * share).quantize(D("0.01"))
-        granted_exp = min(req.requested_exposure_usd, cap_slice)
-        loss_slice = (account_daily_loss_limit_usd * share).quantize(D("0.01"))
+        cap_slice = (available_exposure * share).quantize(D("0.01"), rounding=ROUND_DOWN)
+        req_capped = req.requested_exposure_usd.quantize(D("0.01"), rounding=ROUND_DOWN)
+        granted_exp = min(req_capped, cap_slice, remaining_exp)
+        loss_slice = min(
+            (available_daily_loss * share).quantize(D("0.01"), rounding=ROUND_DOWN),
+            remaining_loss,
+        )
+        remaining_exp -= granted_exp
+        remaining_loss -= loss_slice
         total_exp += granted_exp
         total_loss += loss_slice
-        allocations[req.strategy_id] = {
+        entry = {
+            "strategy_id": req.strategy_id,
             "venue_id": req.venue_id,
-            "symbol": req.symbol,
+            "symbol": req.symbol.strip().upper(),
             "budget_share": f"{float(share):.6f}",
+            "current_exposure_usd": str(max(D("0"), req.current_exposure_usd)),
             "granted_exposure_usd": str(granted_exp),
             "daily_loss_budget_usd": str(loss_slice),
         }
+        allocations[disp_key] = entry
+        allocations_by_market[comp_key] = entry
 
     return {
         "account_max_exposure_usd": str(account_max_exposure_usd),
+        "existing_reserved_exposure_usd": str(existing_reserved_exposure_usd),
+        "total_current_exposure_usd": str(total_current_exposure),
         "available_exposure_usd": str(available_exposure),
         "total_allocated_exposure_usd": str(total_exp),
         "total_allocated_daily_loss_usd": str(total_loss),
         "allocations": allocations,
+        "allocations_by_market": allocations_by_market,
         "blocked": blocked,
     }
+
+
+async def reserve_strategy_budgets(
+    db: Any,
+    requests: Sequence[StrategyBudgetRequest],
+    *,
+    account_max_exposure_usd: Decimal,
+    account_daily_loss_limit_usd: Decimal,
+    user_scope: str = "global",
+) -> dict[str, Any]:
+    """Atomically reserve strategy budgets in a DB-backed ledger under row lock (A06)."""
+    from sqlalchemy import select
+
+    from aion.models.auth import SystemSetting
+
+    ledger_key = f"{_BUDGET_LEDGER_KEY}.{user_scope}"
+    row = await db.scalar(
+        select(SystemSetting).where(SystemSetting.key == ledger_key).with_for_update()
+    )
+    ledger: dict[str, dict[str, str]] = {}
+    if row is not None and row.value:
+        try:
+            ledger = json.loads(row.value)
+        except (ValueError, TypeError):
+            ledger = {}
+
+    # Existing reservations excluding keys being re-requested in this call
+    req_keys = {allocation_key(r.strategy_id, r.venue_id, r.symbol) for r in requests}
+    existing_reserved = sum(
+        (D(str(v.get("granted_exposure_usd", "0"))) for k, v in ledger.items() if k not in req_keys),
+        D("0"),
+    )
+
+    states = await load_all_venue_isolation_states(db)
+    registry = MarketRiskIsolationRegistry()
+    registry.load_states(states)
+
+    result = allocate_multi_strategy_budgets(
+        requests,
+        account_max_exposure_usd=account_max_exposure_usd,
+        account_daily_loss_limit_usd=account_daily_loss_limit_usd,
+        venue_registry=registry,
+        existing_reserved_exposure_usd=existing_reserved,
+    )
+
+    for key, alloc in result["allocations_by_market"].items():
+        if D(alloc["granted_exposure_usd"]) > 0:
+            ledger[key] = alloc
+        else:
+            ledger.pop(key, None)
+
+    payload = json.dumps(ledger, separators=(",", ":"))
+    if row is None:
+        db.add(SystemSetting(key=ledger_key, value=payload, is_secret=False))
+    else:
+        row.value = payload
+    await db.flush()
+    result["persisted_reservations"] = ledger
+    return result
+
+
+async def release_strategy_budget(
+    db: Any,
+    *,
+    strategy_id: str,
+    venue_id: str,
+    symbol: str,
+    user_scope: str = "global",
+) -> bool:
+    """Release a reserved budget entry on failure or strategy shutdown (A06)."""
+    from sqlalchemy import select
+
+    from aion.models.auth import SystemSetting
+
+    ledger_key = f"{_BUDGET_LEDGER_KEY}.{user_scope}"
+    row = await db.scalar(
+        select(SystemSetting).where(SystemSetting.key == ledger_key).with_for_update()
+    )
+    if row is None or not row.value:
+        return False
+    try:
+        ledger = json.loads(row.value)
+    except (ValueError, TypeError):
+        return False
+    key = allocation_key(strategy_id, venue_id, symbol)
+    removed = ledger.pop(key, None) is not None
+    if removed:
+        row.value = json.dumps(ledger, separators=(",", ":"))
+        await db.flush()
+    return removed
 
 
 DEFAULT_VENUE_ADAPTERS: Mapping[str, ExchangeVenueAdapter] = {
