@@ -3,6 +3,11 @@ decay rollback/demotion governance for strategy versions (v2.17-C).
 """
 from __future__ import annotations
 
+import contextlib
+import hashlib
+import json
+import math
+import statistics
 import uuid
 from collections.abc import Mapping
 from decimal import Decimal, InvalidOperation
@@ -89,6 +94,104 @@ def validate_strategy_approval(assumptions: dict[str, Any], policy: Any) -> dict
     }
 
 
+def _metrics_fingerprint(live_metrics: Mapping[str, Any]) -> str:
+    canonical = json.dumps(dict(sorted((str(k), v) for k, v in live_metrics.items())), sort_keys=True, default=str)
+    return hashlib.sha256(canonical.encode()).hexdigest()[:24]
+
+
+async def collect_strategy_ledger_metrics(
+    db: AsyncSession,
+    *,
+    strategy_id: uuid.UUID,
+    user_id: uuid.UUID,
+) -> dict[str, Any] | None:
+    """Compute rolling decay metrics from persisted ledger outcomes (A03)."""
+    from aion.models.autopilot import TradeOutcome
+    from aion.models.research import PaperStrategySession, PaperTradeRecord, StrategyCandidate
+
+    # 1. Check PAPER sessions linked to candidates for this user/strategy name
+    from aion.models.trading import Strategy
+
+    strategy = await db.get(Strategy, strategy_id)
+    if strategy is None or strategy.user_id != user_id:
+        return None
+
+    pnls: list[float] = []
+    max_dd_pct = 0.0
+    cand_ids = (
+        await db.execute(
+            select(StrategyCandidate.id).where(
+                StrategyCandidate.user_id == user_id,
+                StrategyCandidate.name == strategy.name,
+            )
+        )
+    ).scalars().all()
+    if cand_ids:
+        sessions = (
+            await db.execute(
+                select(PaperStrategySession).where(
+                    PaperStrategySession.user_id == user_id,
+                    PaperStrategySession.candidate_id.in_(cand_ids),
+                )
+            )
+        ).scalars().all()
+        session_ids = [s.id for s in sessions]
+        for s in sessions:
+            m = s.metrics or {}
+            with contextlib.suppress(TypeError, ValueError):
+                max_dd_pct = max(max_dd_pct, float(m.get("max_drawdown_pct", 0.0)))
+        if session_ids:
+            trades = (
+                await db.execute(
+                    select(PaperTradeRecord)
+                    .where(
+                        PaperTradeRecord.user_id == user_id,
+                        PaperTradeRecord.session_id.in_(session_ids),
+                        PaperTradeRecord.status == "CLOSED",
+                    )
+                    .order_by(PaperTradeRecord.closed_at.asc())
+                )
+            ).scalars().all()
+            pnls.extend(float(t.pnl) for t in trades if t.pnl is not None)
+
+    # 2. Fallback/augment with TradeOutcome rows if no PAPER trades exist
+    if not pnls:
+        outcomes = (
+            await db.execute(
+                select(TradeOutcome)
+                .where(TradeOutcome.user_id == user_id)
+                .order_by(TradeOutcome.closed_at.asc())
+                .limit(200)
+            )
+        ).scalars().all()
+        pnls.extend(float(o.realized_pnl) for o in outcomes if o.realized_pnl is not None)
+
+    if not pnls:
+        return None
+
+    consecutive_losses = 0
+    for p in reversed(pnls):
+        if p < 0:
+            consecutive_losses += 1
+        else:
+            break
+
+    rolling_sharpe: float | None = None
+    if len(pnls) >= 5:
+        mu = statistics.fmean(pnls)
+        sd = statistics.stdev(pnls)
+        if sd > 1e-12:
+            rolling_sharpe = (mu / sd) * math.sqrt(len(pnls))
+
+    return {
+        "max_drawdown_pct": max_dd_pct,
+        "consecutive_losses": consecutive_losses,
+        "rolling_sharpe": rolling_sharpe,
+        "trades": len(pnls),
+        "realized_pnl": sum(pnls),
+    }
+
+
 async def enforce_strategy_decay_governance(
     db: AsyncSession,
     *,
@@ -99,9 +202,19 @@ async def enforce_strategy_decay_governance(
     max_consecutive_losses: int = 5,
     min_rolling_sharpe: float = -0.25,
     actor: str = "evolution_supervisor",
+    expected_version_id: uuid.UUID | None = None,
+    evaluation_window: str | None = None,
+    evidence_source: str = "request",
 ) -> dict[str, Any]:
-    """Detect strategy decay and execute automatic rollback to a prior approved
-    version (or suspend the strategy when no prior stable version exists).
+    """Detect strategy decay and execute idempotent automatic rollback to a prior
+    approved version (or suspend when no prior stable version exists).
+
+    Idempotency & version-binding guarantees (A03):
+    - Under row lock, if ``expected_version_id`` does not match the current active
+      version, returns ``STALE_VERSION`` without mutating the restored version.
+    - Retries with the same ``evaluation_window`` or identical evidence digest
+      after a rollback to the current version return ``ALREADY_ENFORCED`` and
+      never suspend the newly restored fallback version.
     """
     from aion.models.research import StrategyApproval
     from aion.models.trading import Strategy, StrategyVersion
@@ -113,6 +226,70 @@ async def enforce_strategy_decay_governance(
     )
     if strategy is None:
         return {"status": "NOT_FOUND"}
+
+    if expected_version_id is not None and strategy.active_version_id != expected_version_id:
+        return {
+            "status": "STALE_VERSION",
+            "strategy_id": str(strategy.id),
+            "state": strategy.state,
+            "expected_version_id": str(expected_version_id),
+            "active_version_id": str(strategy.active_version_id) if strategy.active_version_id else None,
+        }
+
+    metrics_digest = _metrics_fingerprint(live_metrics)
+    window_key = (evaluation_window or "").strip() or None
+    target_ver_str = str(strategy.active_version_id) if strategy.active_version_id else "none"
+    idempotency_key = hashlib.sha256(
+        f"{strategy.id}|{target_ver_str}|{window_key or metrics_digest}".encode()
+    ).hexdigest()[:32]
+
+    # Check prior automated decay actions for this strategy's versions to make
+    # retries, duplicates, and concurrent calls strictly idempotent (A03).
+    version_ids = (
+        await db.execute(select(StrategyVersion.id).where(StrategyVersion.strategy_id == strategy.id))
+    ).scalars().all()
+    if version_ids:
+        prior_actions = (
+            await db.execute(
+                select(StrategyApproval)
+                .where(
+                    StrategyApproval.user_id == user_id,
+                    StrategyApproval.strategy_version_id.in_(version_ids),
+                    StrategyApproval.decision.in_(("AUTO_ROLLBACK", "AUTO_SUSPENDED")),
+                )
+                .order_by(StrategyApproval.created_at.desc())
+                .limit(20)
+            )
+        ).scalars().all()
+        for prev in prior_actions:
+            rc = prev.risk_check or {}
+            prev_window = rc.get("evaluation_window")
+            prev_digest = rc.get("metrics_digest")
+            prev_idem = rc.get("idempotency_key")
+            same_window = window_key is not None and prev_window == window_key
+            same_idem = prev_idem == idempotency_key
+            # Exact retry right after an AUTO_ROLLBACK: active_version_id is now the
+            # restored fallback version (prev.strategy_version_id) and payload digest matches.
+            retry_after_rollback = (
+                prev.decision == "AUTO_ROLLBACK"
+                and strategy.active_version_id == prev.strategy_version_id
+                and prev_digest == metrics_digest
+            )
+            if same_idem or same_window or retry_after_rollback:
+                return {
+                    "status": "ALREADY_ENFORCED",
+                    "idempotent_replay": True,
+                    "action": (
+                        "ROLLED_BACK_TO_APPROVED_VERSION"
+                        if prev.decision == "AUTO_ROLLBACK"
+                        else "SUSPENDED_NO_FALLBACK_VERSION"
+                    ),
+                    "strategy_id": str(strategy.id),
+                    "state": strategy.state,
+                    "active_version_id": str(strategy.active_version_id) if strategy.active_version_id else None,
+                    "prior_version_id": rc.get("prior_version_id"),
+                    "decay": rc.get("decay") or {},
+                }
 
     decay = detect_strategy_decay(
         live_metrics,
@@ -171,6 +348,10 @@ async def enforce_strategy_decay_governance(
                 risk_check={
                     "prior_state": previous_state,
                     "prior_version_id": str(previous_version_id) if previous_version_id else None,
+                    "evaluation_window": window_key,
+                    "idempotency_key": idempotency_key,
+                    "metrics_digest": metrics_digest,
+                    "evidence_source": evidence_source,
                     "decay": decay,
                     "live_metrics": dict(live_metrics),
                 },
@@ -185,6 +366,7 @@ async def enforce_strategy_decay_governance(
         "state": strategy.state,
         "prior_version_id": str(previous_version_id) if previous_version_id else None,
         "active_version_id": str(strategy.active_version_id) if strategy.active_version_id else None,
+        "evidence_source": evidence_source,
         "decay": decay,
     }
 
