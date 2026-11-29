@@ -476,6 +476,9 @@ async def rollback_strategy(
 
 
 class DecayCheckIn(AionModel):
+    expected_version_id: uuid.UUID | None = None
+    evaluation_window: str | None = Field(default=None, max_length=128)
+    use_ledger_metrics: bool = True
     max_drawdown_pct: float | None = Field(default=None, ge=0, le=100)
     consecutive_losses: int | None = Field(default=None, ge=0, le=1000)
     rolling_sharpe: float | None = Field(default=None, ge=-20, le=20)
@@ -491,8 +494,13 @@ async def check_strategy_decay(
     db: DbSession,
     user: CurrentUser,
 ) -> dict[str, Any]:
-    """Evaluate rolling strategy performance and auto-rollback or suspend on decay."""
-    from aion.services.strategy_governance import enforce_strategy_decay_governance
+    """Evaluate rolling strategy performance and idempotently auto-rollback or
+    suspend on decay (A03). Prefers persisted ledger evidence when available.
+    """
+    from aion.services.strategy_governance import (
+        collect_strategy_ledger_metrics,
+        enforce_strategy_decay_governance,
+    )
 
     strategy = await _get_strategy(db, strategy_id, user)
     policy = await db.scalar(
@@ -504,14 +512,32 @@ async def check_strategy_decay(
     dd_limit = float(policy.max_drawdown_pct) if policy is not None else 15.0
     loss_limit = int(policy.max_consecutive_losses) if policy is not None else 5
 
+    ledger_metrics = (
+        await collect_strategy_ledger_metrics(db, strategy_id=strategy.id, user_id=strategy.user_id)
+        if payload.use_ledger_metrics
+        else None
+    )
+    if ledger_metrics is not None:
+        effective_metrics = ledger_metrics
+        evidence_source = "ledger"
+    else:
+        effective_metrics = payload.model_dump(
+            exclude_none=True,
+            exclude={"expected_version_id", "evaluation_window", "use_ledger_metrics"},
+        )
+        evidence_source = "request"
+
     outcome = await enforce_strategy_decay_governance(
         db,
         strategy_id=strategy.id,
         user_id=strategy.user_id,
-        live_metrics=payload.model_dump(exclude_none=True),
+        live_metrics=effective_metrics,
         max_drawdown_pct=dd_limit,
         max_consecutive_losses=loss_limit,
         actor=user.username,
+        expected_version_id=payload.expected_version_id,
+        evaluation_window=payload.evaluation_window,
+        evidence_source=evidence_source,
     )
     if outcome.get("status") == "ENFORCED":
         await record_audit(
