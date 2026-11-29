@@ -10,6 +10,8 @@ AION（Autonomous Intelligence & Optimization Network）将多智能体市场分
 
 [AION 官网源码](backend/aion/web/site/) · [Android 客户端文档](android/README.md)
 
+`v2.16.1-dev` 用于按总任务书推进 AION 3.0 并记录验收进度。`main` 用于维护和发布正式版本。 [AION 3.0 总任务书 v2.6](docs/Aion%203%200%20Master%20Task%20Book%20V2%206.md)
+
 本开发版基于 v2.16.0，已完成 v2.14-A 执行补强的本地验证。真实 Binance Testnet 演练待验收，v2.17 策略进化待实现。 [查看开发进度与验收记录](docs/3.0-progress.md)
 
 ![Python](https://img.shields.io/badge/Python-3.12-3776AB?logo=python&logoColor=white)
