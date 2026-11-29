@@ -19,36 +19,81 @@ SLIPPAGE_BPS = D("2")
 VOLUME_PARTICIPATION = D("0.10")
 
 
-def paper_signal_for(kind: str, values: Sequence[float | None], threshold: float) -> str:
-    """Translate causal completed-bar factor values into a PAPER side."""
+def paper_signal_for(
+    kind: str,
+    values: Sequence[float | None],
+    threshold: float,
+    *,
+    window: Sequence | None = None,
+    signals: dict | None = None,
+    short_threshold: float | None = None,
+    direction_mode: str = "BOTH",
+    regime_label: str | None = None,
+) -> str:
+    """Translate causal completed-bar factor values into a PAPER side using the
+    exact same signal & regime-switching logic as backtest (A02).
+    """
+    if window is not None and signals is not None:
+        from aion.quant.strategy_research import resolve_strategy_signal
+
+        return resolve_strategy_signal(
+            window,
+            signals,
+            kind=kind,
+            threshold=threshold,
+            short_threshold=short_threshold,
+            direction_mode=direction_mode,
+        ).value
+
     if not values:
         return "FLAT"
     current = values[-1]
     if current is None:
         return "FLAT"
-    if kind in {"trend_confirmation", "regime_adaptive_blend"}:
+
+    active_kind = kind
+    active_threshold = threshold
+    if active_kind == "regime_adaptive_blend":
+        label = regime_label or "TRENDING"
+        if label == "RANGING":
+            active_kind = "range_reversion"
+            active_threshold = max(0.15, threshold * 1.1)
+        elif label == "HIGH_VOLATILITY":
+            active_kind = "high_volatility_defensive"
+            active_threshold = max(0.35, threshold * 1.8)
+        else:
+            active_kind = "trend_confirmation"
+
+    if active_kind == "trend_confirmation":
         if len(values) < 2 or values[-2] is None:
             return "FLAT"
         previous = values[-2]
-        if current * previous <= 0 or min(abs(current), abs(previous)) < threshold:
+        if current * previous <= 0 or min(abs(current), abs(previous)) < active_threshold:
             return "FLAT"
         value = current
-    elif kind == "range_reversion":
-        if abs(current) < threshold:
+    elif active_kind == "range_reversion":
+        if abs(current) < active_threshold:
             return "FLAT"
         value = -current
-    elif kind == "high_volatility_defensive":
-        if abs(current) < threshold:
+    elif active_kind == "high_volatility_defensive":
+        if abs(current) < active_threshold:
             return "FLAT"
         value = current
-    elif kind == "asymmetric_long_short":
-        if current > 0 and current >= threshold or current < 0 and abs(current) >= threshold * 1.25:
+    elif active_kind == "asymmetric_long_short":
+        short_thr = short_threshold if short_threshold is not None else active_threshold * 1.25
+        if current > 0 and current >= active_threshold or current < 0 and abs(current) >= short_thr:
             value = current
         else:
             return "FLAT"
     else:
         return "FLAT"
-    return "LONG" if value > 0 else "SHORT"
+
+    raw = "LONG" if value > 0 else "SHORT"
+    if direction_mode == "LONG_ONLY" and raw == "SHORT":
+        return "FLAT"
+    if direction_mode == "SHORT_ONLY" and raw == "LONG":
+        return "FLAT"
+    return raw
 
 
 def _profile(kind: str) -> tuple[Decimal, Decimal, Decimal]:
@@ -86,7 +131,7 @@ async def process_paper_sessions(session_factory: async_sessionmaker) -> int:
     from aion.models.factors import FactorRecord
     from aion.models.market import MarketCandle
     from aion.models.research import PaperStrategySession, PaperTradeRecord, StrategyCandidate
-    from aion.quant.strategy_research import _build_consensus, as_backtest_candles
+    from aion.quant.strategy_research import as_backtest_candles, build_frozen_signal_series
 
     advanced = 0
     async with session_factory() as db:
@@ -122,26 +167,44 @@ async def process_paper_sessions(session_factory: async_sessionmaker) -> int:
             candles_rows = list(reversed(candles_rows))
             if len(candles_rows) < 3:
                 continue
+            session_created_at = session.created_at or dt.datetime.now(dt.UTC)
             factors = (await db.execute(select(FactorRecord).where(
                 FactorRecord.user_id == session.user_id,
                 FactorRecord.symbol == symbol,
                 FactorRecord.interval == interval,
-                FactorRecord.status == "ACTIVE",
             ))).scalars().all()
+            if not spec.get("factor_weights") and not spec.get("factor_ids") and not spec.get("factor_names"):
+                factors = [
+                    f for f in factors
+                    if f.status == "ACTIVE" and (f.created_at is None or f.created_at <= session_created_at)
+                ]
             candles = as_backtest_candles(candles_rows)
-            signals = _build_consensus(factors, candles)
+            signals = build_frozen_signal_series(spec, factors, candles)
             kind = str(spec.get("strategy_kind", "trend_confirmation"))
-            threshold = float((spec.get("parameters") or {}).get("signal_threshold") or {
+            params = dict(spec.get("parameters") or {})
+            threshold = float(params.get("signal_threshold") or {
                 "trend_confirmation": 0.18,
                 "range_reversion": 0.22,
                 "high_volatility_defensive": 0.65,
                 "regime_adaptive_blend": 0.20,
                 "asymmetric_long_short": 0.24,
             }.get(kind, 1.0))
-            notional_fraction, stop_pct, target_pct = _profile(kind)
+            short_threshold = (
+                float(params["short_threshold"]) if params.get("short_threshold") is not None else None
+            )
+            direction_mode = str(params.get("direction_mode") or "BOTH")
+            default_notional, default_stop, default_target = _profile(kind)
+            notional_fraction = (
+                D(str(params["max_notional_fraction"]))
+                if params.get("max_notional_fraction") is not None
+                else default_notional
+            )
+            stop_pct = D(str(params["stop_loss_pct"])) if params.get("stop_loss_pct") is not None else default_stop
+            target_pct = (
+                D(str(params["take_profit_pct"])) if params.get("take_profit_pct") is not None else default_target
+            )
             last_raw = metrics.get("last_processed_candle")
             last_time = dt.datetime.fromisoformat(last_raw) if last_raw else None
-            session_created_at = session.created_at or dt.datetime.now(dt.UTC)
             open_trade = await db.scalar(select(PaperTradeRecord).where(
                 PaperTradeRecord.session_id == session.id,
                 PaperTradeRecord.user_id == session.user_id,
@@ -160,7 +223,15 @@ async def process_paper_sessions(session_factory: async_sessionmaker) -> int:
                 previous_values = [signals.get(candles[index - 1].open_time)]
                 if index >= 2:
                     previous_values.insert(0, signals.get(candles[index - 2].open_time))
-                side = paper_signal_for(kind, previous_values, threshold)
+                side = paper_signal_for(
+                    kind,
+                    previous_values,
+                    threshold,
+                    window=candles[:index],
+                    signals=signals,
+                    short_threshold=short_threshold,
+                    direction_mode=direction_mode,
+                )
                 # Protective exits are checked against the current bar; if both
                 # barriers are touched, stop loss is conservatively first.
                 blocked_reentry = False

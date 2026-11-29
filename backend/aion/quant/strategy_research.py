@@ -37,6 +37,117 @@ SUPPORTED_STRATEGY_KINDS = frozenset({
 DIRECTION_MODES = frozenset({"BOTH", "LONG_ONLY", "SHORT_ONLY"})
 
 
+def resolve_strategy_signal(
+    window: Sequence[Candle],
+    signals: Mapping[datetime, float],
+    *,
+    kind: str = "trend_confirmation",
+    threshold: float = 0.18,
+    short_threshold: float | None = None,
+    direction_mode: str = "BOTH",
+) -> Signal:
+    """Single source of truth for causal bar-by-bar strategy direction (A02).
+    Shared by both historical backtest and PAPER observer to guarantee identical
+    direction, regime switching, and threshold semantics.
+    """
+    if not window:
+        return Signal.FLAT
+    value = signals.get(window[-1].open_time)
+    if value is None:
+        return Signal.FLAT
+
+    active_kind = kind
+    active_threshold = threshold
+    if active_kind == "regime_adaptive_blend":
+        regime_label = detect_market_regime(window[-30:])["label"] if len(window) >= 30 else "TRENDING"
+        if regime_label == "RANGING":
+            active_kind = "range_reversion"
+            active_threshold = max(0.15, threshold * 1.1)
+        elif regime_label == "HIGH_VOLATILITY":
+            active_kind = "high_volatility_defensive"
+            active_threshold = max(0.35, threshold * 1.8)
+        else:
+            active_kind = "trend_confirmation"
+
+    if active_kind == "trend_confirmation":
+        previous = signals.get(window[-2].open_time) if len(window) >= 2 else None
+        if (
+            previous is None
+            or value * previous <= 0
+            or min(abs(value), abs(previous)) < active_threshold
+        ):
+            return Signal.FLAT
+        effective_val = value
+    elif active_kind == "range_reversion":
+        if abs(value) < active_threshold:
+            return Signal.FLAT
+        effective_val = -value
+    elif active_kind == "high_volatility_defensive":
+        if abs(value) < active_threshold:
+            return Signal.FLAT
+        effective_val = value
+    elif active_kind == "asymmetric_long_short":
+        short_thr = short_threshold if short_threshold is not None else active_threshold * 1.25
+        if value > 0 and value >= active_threshold or value < 0 and abs(value) >= short_thr:
+            effective_val = value
+        else:
+            return Signal.FLAT
+    else:
+        raise ValueError(f"unsupported strategy kind: {kind}")
+
+    raw_signal = Signal.LONG if effective_val > 0 else Signal.SHORT
+    if direction_mode == "LONG_ONLY" and raw_signal is Signal.SHORT:
+        return Signal.FLAT
+    if direction_mode == "SHORT_ONLY" and raw_signal is Signal.LONG:
+        return Signal.FLAT
+    return raw_signal
+
+
+def build_frozen_signal_series(
+    spec: Mapping[str, Any],
+    factors: Sequence[Any],
+    candles: Sequence[Candle],
+) -> dict[datetime, float]:
+    """Build causal consensus signals strictly from a candidate's frozen factor
+    weights/subset when present, falling back to equal-weight consensus only
+    for legacy specs without frozen weights (A02).
+    """
+    frozen_weights = spec.get("factor_weights")
+    if isinstance(frozen_weights, Mapping) and frozen_weights:
+        by_key: dict[str, Any] = {}
+        for rec in factors:
+            by_key[str(getattr(rec, "factor_name", ""))] = rec
+            if getattr(rec, "id", None) is not None:
+                by_key[str(rec.id)] = rec
+        selected: list[Any] = []
+        weights: dict[str, float] = {}
+        for key, raw_w in frozen_weights.items():
+            rec = by_key.get(str(key))
+            if rec is None:
+                continue
+            try:
+                w = float(raw_w)
+            except (TypeError, ValueError):
+                continue
+            if w > 0:
+                selected.append(rec)
+                weights[str(getattr(rec, "factor_name", key))] = w
+        if selected:
+            return _build_consensus(selected, candles, factor_weights=weights)
+
+    frozen_ids = spec.get("factor_ids") or spec.get("factor_names")
+    if isinstance(frozen_ids, Sequence) and not isinstance(frozen_ids, str | bytes) and frozen_ids:
+        allowed = {str(item) for item in frozen_ids}
+        selected = [
+            rec for rec in factors
+            if str(getattr(rec, "id", "")) in allowed or str(getattr(rec, "factor_name", "")) in allowed
+        ]
+        if selected:
+            return _build_consensus(selected, candles)
+
+    return _build_consensus(factors, candles)
+
+
 @dataclass(frozen=True, slots=True)
 class _FactorConsensusStrategy:
     signals: Mapping[datetime, float]
@@ -47,57 +158,14 @@ class _FactorConsensusStrategy:
     min_candles: int = 1
 
     def on_candle(self, index: int, window: Sequence[Candle], position: PositionState | None) -> Signal:
-        value = self.signals.get(window[-1].open_time)
-        if value is None:
-            return Signal.FLAT
-
-        active_kind = self.kind
-        active_threshold = self.threshold
-        if active_kind == "regime_adaptive_blend":
-            regime_label = detect_market_regime(window[-30:])["label"] if len(window) >= 30 else "TRENDING"
-            if regime_label == "RANGING":
-                active_kind = "range_reversion"
-                active_threshold = max(0.15, self.threshold * 1.1)
-            elif regime_label == "HIGH_VOLATILITY":
-                active_kind = "high_volatility_defensive"
-                active_threshold = max(0.35, self.threshold * 1.8)
-            else:
-                active_kind = "trend_confirmation"
-
-        if active_kind == "trend_confirmation":
-            # Require two consecutive completed bars to agree; this deliberately
-            # reduces turnover rather than reacting to a single noisy print.
-            previous = self.signals.get(window[-2].open_time) if len(window) >= 2 else None
-            if (
-                previous is None
-                or value * previous <= 0
-                or min(abs(value), abs(previous)) < active_threshold
-            ):
-                return Signal.FLAT
-            effective_val = value
-        elif active_kind == "range_reversion":
-            if abs(value) < active_threshold:
-                return Signal.FLAT
-            effective_val = -value
-        elif active_kind == "high_volatility_defensive":
-            if abs(value) < active_threshold:
-                return Signal.FLAT
-            effective_val = value
-        elif active_kind == "asymmetric_long_short":
-            short_thr = self.short_threshold if self.short_threshold is not None else active_threshold * 1.25
-            if value > 0 and value >= active_threshold or value < 0 and abs(value) >= short_thr:
-                effective_val = value
-            else:
-                return Signal.FLAT
-        else:
-            raise ValueError(f"unsupported strategy kind: {self.kind}")
-
-        raw_signal = Signal.LONG if effective_val > 0 else Signal.SHORT
-        if self.direction_mode == "LONG_ONLY" and raw_signal is Signal.SHORT:
-            return Signal.FLAT
-        if self.direction_mode == "SHORT_ONLY" and raw_signal is Signal.LONG:
-            return Signal.FLAT
-        return raw_signal
+        return resolve_strategy_signal(
+            window,
+            self.signals,
+            kind=self.kind,
+            threshold=self.threshold,
+            short_threshold=self.short_threshold,
+            direction_mode=self.direction_mode,
+        )
 
 
 def as_backtest_candles(rows: Sequence[Any]) -> list[Candle]:
@@ -321,7 +389,12 @@ def optimize_factor_combination(
     }
 
 
-def _build_consensus(records: Sequence[Any], candles: Sequence[Candle]) -> dict[datetime, float]:
+def _build_consensus(
+    records: Sequence[Any],
+    candles: Sequence[Candle],
+    *,
+    factor_weights: Mapping[str, float] | None = None,
+) -> dict[datetime, float]:
     if len(records) < 2 or not candles:
         return {}
     weighted: dict[datetime, float] = {}
@@ -329,9 +402,9 @@ def _build_consensus(records: Sequence[Any], candles: Sequence[Candle]) -> dict[
     for record in records:
         try:
             series = factor_series(record, candles)
-            # Equal weights avoid using IC/ICIR estimated on the full dataset
-            # as hidden information inside the holdout period.
-            weight = 1.0
+            # Equal weights by default; frozen strategy weights when explicitly provided (A02).
+            rec_name = str(getattr(record, "factor_name", "") or getattr(record, "name", ""))
+            weight = float(factor_weights.get(rec_name, 1.0)) if factor_weights is not None else 1.0
             if record.direction == "NEGATIVE":
                 sign = -1.0
             elif record.direction == "POSITIVE":
