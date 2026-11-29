@@ -13,7 +13,7 @@ from decimal import Decimal
 from typing import Any
 
 import httpx
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -283,9 +283,25 @@ async def _ingest_microstructure(
     except Exception as exc:  # noqa: BLE001
         logger.debug("orderbook ingest skipped for %s: %s", symbol, exc)
     try:
-        trades = await _get(client, "/fapi/v1/aggTrades", {"symbol": symbol, "limit": 100})
-        if isinstance(trades, list):
-            out["agg_trades"] = await ingest_agg_trades_payload(db, symbol, trades, server_time)
+        # Cursor-based aggTrades catch-up using last archived agg_trade_id (A13).
+        last_agg_id = await db.scalar(
+            select(func.max(MarketAggTrade.agg_trade_id)).where(MarketAggTrade.symbol == symbol.upper())
+        )
+        total_agg = 0
+        cursor_id = int(last_agg_id) + 1 if last_agg_id is not None else None
+        for _page in range(3):
+            params: dict[str, Any] = {"symbol": symbol, "limit": 500}
+            if cursor_id is not None:
+                params["fromId"] = cursor_id
+            trades = await _get(client, "/fapi/v1/aggTrades", params)
+            if not isinstance(trades, list) or not trades:
+                break
+            total_agg += await ingest_agg_trades_payload(db, symbol, trades, server_time)
+            max_seen = max((int(t["a"]) for t in trades if "a" in t), default=None)
+            if max_seen is None or len(trades) < 500:
+                break
+            cursor_id = max_seen + 1
+        out["agg_trades"] = total_agg
     except Exception as exc:  # noqa: BLE001
         logger.debug("aggTrades ingest skipped for %s: %s", symbol, exc)
     try:
@@ -552,3 +568,20 @@ async def run_forever(
         except Exception:  # noqa: BLE001 - the loop must survive transient failures
             logger.exception("market ingest pass crashed")
         await asyncio.sleep(max(interval_seconds, 15))
+
+
+async def archive_stream_liquidation(db: AsyncSession, event: dict[str, Any]) -> int:
+    """Archive a real-time Binance public forceOrder stream event into MarketLiquidation (A13)."""
+    order = event.get("o") if isinstance(event.get("o"), dict) else event
+    symbol = str(order.get("s") or event.get("symbol") or "").upper()
+    if not symbol:
+        return 0
+    payload = [{
+        "symbol": symbol,
+        "side": order.get("S") or order.get("side"),
+        "price": order.get("ap") or order.get("p") or order.get("price"),
+        "origQty": order.get("q") or order.get("origQty"),
+        "executedQty": order.get("z") or order.get("l") or order.get("executedQty"),
+        "time": order.get("T") or event.get("E") or order.get("time"),
+    }]
+    return await ingest_liquidations_payload(db, symbol, payload, dt.datetime.now(dt.UTC))

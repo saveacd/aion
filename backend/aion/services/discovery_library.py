@@ -218,7 +218,9 @@ async def persist_discovery(db: AsyncSession, task: FactorResearchTask, dataset:
             max(HOLDOUT_COUNT, len(monitored)),
         )
         if evidence:
-            changes.append(_record_evidence(db, record, task, dataset, peers, evidence))
+            obs = _record_evidence(db, record, task, dataset, peers, evidence)
+            changes.append(obs)
+            await _maybe_archive_qd_elite(db, task, record, dataset, {}, evidence["primary"], observation=obs)
         elif record.status == "ACTIVE" and state["active_until"] < dataset["as_of"]:
             _transition(db, record, "DEGRADED", "VALIDATION_WINDOW_EXPIRED")
             state = {**state, "version": state["version"] + 1, "passes": 0, "latest_task_id": str(task.id)}
@@ -265,9 +267,10 @@ async def persist_discovery(db: AsyncSession, task: FactorResearchTask, dataset:
             candidate["holdout"]["last_label_at"], baseline,
         )
         if evidence:
-            changes.append(_record_evidence(db, record, task, dataset, peers, evidence))
+            obs = _record_evidence(db, record, task, dataset, peers, evidence)
+            changes.append(obs)
             consumed.append(evidence["primary"]["last_label_at"])
-            await _maybe_archive_qd_elite(db, task, record, dataset, candidate, evidence["primary"])
+            await _maybe_archive_qd_elite(db, task, record, dataset, candidate, evidence["primary"], observation=obs)
     return {"changes": changes, "discovery_watermark": max(consumed, default=watermark),
             "adoption": "VALIDATED" if consumed else "NO_NEW_EVIDENCE"}
 
@@ -279,8 +282,10 @@ async def _maybe_archive_qd_elite(
     dataset: dict,
     candidate: dict,
     primary_metrics: dict,
-) -> None:
-    """Update MAP-Elites QD niche table when a candidate beats the existing niche elite."""
+    *,
+    observation: dict[str, Any] | None = None,
+) -> bool:
+    """Update MAP-Elites QD niche table only for ACTIVE factors passing full validation (A14)."""
     from aion.models.research import FactorQDArchiveEntry
     from aion.quant.factor_ensemble import detect_market_regime
     from aion.quant.qd_archive import (
@@ -289,11 +294,19 @@ async def _maybe_archive_qd_elite(
         classify_economic_mechanism,
     )
 
+    # Strictly block FAILED, DEGRADED, or AWAITING_REPLICATION factors from QD archive (A14).
+    if record.status != "ACTIVE":
+        return False
+    if observation is not None and not bool(observation.get("passed")):
+        return False
+    if primary_metrics.get("passed") is False:
+        return False
+
     rank_ic = float(primary_metrics.get("rank_ic") or 0.0)
     net_ret = float(primary_metrics.get("net_return_per_interval") or 0.0)
     quality = abs(rank_ic)
     if quality < 0.02 or net_ret <= 0.0:
-        return
+        return False
 
     bars = dataset.get("bars") or []
     regime = detect_market_regime(bars[-60:])["label"] if len(bars) >= 30 else "ALL"
@@ -316,7 +329,7 @@ async def _maybe_archive_qd_elite(
     )
     if existing is not None:
         if float(existing.quality_score) >= quality:
-            return
+            return False
         existing.ast_fingerprint = fp
         existing.expression = record.expression
         existing.quality_score = Decimal(f"{quality:.8f}")
@@ -344,3 +357,5 @@ async def _maybe_archive_qd_elite(
                 details={"task_id": str(task.id), "dataset_id": dataset.get("dataset_id")},
             )
         )
+
+    return True

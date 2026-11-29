@@ -50,16 +50,111 @@ async def load_candles(
 
 
 async def freeze_research_dataset(db: AsyncSession, symbol: str, interval: str, as_of: dt.datetime) -> dict:
+    from bisect import bisect_right
+
+    from aion.models.market import (
+        MarketAggTrade,
+        MarketLiquidation,
+        MarketLongShortRatio,
+        MarketOrderBookSnapshot,
+    )
     from aion.quant.datasets import freeze_candles
 
     candles = await load_candles(db, symbol, interval, as_of=as_of)
     funding = []
+    microstructure_by_bar: dict[str, dict[str, str]] = {}
     if candles:
+        window_start = candles[0].open_time
         funding = (await db.scalars(select(MarketFundingSettlement).where(
             MarketFundingSettlement.symbol == symbol, MarketFundingSettlement.settled_at <= as_of,
-            MarketFundingSettlement.settled_at >= candles[0].open_time - dt.timedelta(hours=8),
+            MarketFundingSettlement.settled_at >= window_start - dt.timedelta(hours=8),
         ).order_by(MarketFundingSettlement.settled_at))).all()
-    return freeze_candles(candles, symbol=symbol, interval=interval, as_of=as_of, funding=funding)
+
+        # Point-in-time microstructure alignment per candle (A13).
+        openings = [c.open_time.astimezone(dt.UTC) for c in candles]
+        bar_keys = [t.isoformat() for t in openings]
+
+        def _bar_key(ts: dt.datetime) -> str | None:
+            ts_utc = ts.astimezone(dt.UTC) if ts.tzinfo is not None else ts.replace(tzinfo=dt.UTC)
+            idx = bisect_right(openings, ts_utc) - 1
+            if 0 <= idx < len(candles) and ts_utc <= candles[idx].close_time.astimezone(dt.UTC):
+                return bar_keys[idx]
+            return None
+
+        ob_rows = (await db.scalars(select(MarketOrderBookSnapshot).where(
+            MarketOrderBookSnapshot.symbol == symbol,
+            MarketOrderBookSnapshot.captured_at >= window_start,
+            MarketOrderBookSnapshot.captured_at <= as_of,
+        ).order_by(MarketOrderBookSnapshot.captured_at))).all()
+        for ob in ob_rows:
+            bk = _bar_key(ob.captured_at)
+            if bk is not None and ob.imbalance is not None:
+                microstructure_by_bar.setdefault(bk, {})["orderbook_imbalance"] = str(ob.imbalance)
+
+        ls_rows = (await db.scalars(select(MarketLongShortRatio).where(
+            MarketLongShortRatio.symbol == symbol,
+            MarketLongShortRatio.captured_at >= window_start,
+            MarketLongShortRatio.captured_at <= as_of,
+        ).order_by(MarketLongShortRatio.captured_at))).all()
+        for ls in ls_rows:
+            bk = _bar_key(ls.captured_at)
+            if bk is not None and ls.long_short_ratio is not None:
+                microstructure_by_bar.setdefault(bk, {})["long_short_ratio"] = str(ls.long_short_ratio)
+
+        trade_rows = (await db.scalars(select(MarketAggTrade).where(
+            MarketAggTrade.symbol == symbol,
+            MarketAggTrade.traded_at >= window_start,
+            MarketAggTrade.traded_at <= as_of,
+        ).order_by(MarketAggTrade.traded_at))).all()
+        buy_vol: dict[str, D] = {}
+        sell_vol: dict[str, D] = {}
+        for tr in trade_rows:
+            bk = _bar_key(tr.traded_at)
+            if bk is None:
+                continue
+            notional = D(tr.quote_qty) if getattr(tr, "quote_qty", None) is not None else D(tr.price) * D(tr.quantity)
+            if getattr(tr, "is_buyer_maker", False):
+                sell_vol[bk] = sell_vol.get(bk, D("0")) + notional
+            else:
+                buy_vol[bk] = buy_vol.get(bk, D("0")) + notional
+        for bk in set(buy_vol) | set(sell_vol):
+            bv = buy_vol.get(bk, D("0"))
+            sv = sell_vol.get(bk, D("0"))
+            tot = bv + sv
+            if tot > 0:
+                microstructure_by_bar.setdefault(bk, {})["taker_flow_imbalance"] = str((bv - sv) / tot)
+
+        liq_rows = (await db.scalars(select(MarketLiquidation).where(
+            MarketLiquidation.symbol == symbol,
+            MarketLiquidation.event_time >= window_start,
+            MarketLiquidation.event_time <= as_of,
+        ).order_by(MarketLiquidation.event_time))).all()
+        liq_long: dict[str, D] = {}
+        liq_short: dict[str, D] = {}
+        for lq in liq_rows:
+            bk = _bar_key(lq.event_time)
+            if bk is None:
+                continue
+            val = D(lq.price) * D(lq.quantity)
+            if str(lq.side).upper() == "SELL":
+                liq_long[bk] = liq_long.get(bk, D("0")) + val
+            else:
+                liq_short[bk] = liq_short.get(bk, D("0")) + val
+        for bk in set(liq_long) | set(liq_short):
+            ll = liq_long.get(bk, D("0"))
+            ls_v = liq_short.get(bk, D("0"))
+            tot = ll + ls_v
+            if tot > 0:
+                microstructure_by_bar.setdefault(bk, {})["liquidation_imbalance"] = str((ls_v - ll) / tot)
+
+    return freeze_candles(
+        candles,
+        symbol=symbol,
+        interval=interval,
+        as_of=as_of,
+        funding=funding,
+        microstructure_by_bar=microstructure_by_bar or None,
+    )
 
 
 async def run_factor_research(
