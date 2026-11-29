@@ -580,9 +580,16 @@ def evaluate_factor_strategy(
         return {"status": "BLOCKED", "reason": "INCOMPLETE_WALK_FORWARD_FOLDS", "execution_enabled": False}
 
     all_trades = [trade for _, _, _, result in fold_results for trade in result.trades]
-    oos_bar_returns = [ret for _, _, _, result in fold_results for ret in _equity_returns(result.equity_curve)]
+    oos_bar_returns: list[float] = []
+    oos_bar_returns_by_time: dict[str, float] = {}
+    for _, _, _, result in fold_results:
+        eq_pts = result.equity_curve
+        for prev_pt, cur_pt in zip(eq_pts, eq_pts[1:], strict=False):
+            if prev_pt.equity > 0:
+                r = float((cur_pt.equity / prev_pt.equity) - Decimal("1"))
+                oos_bar_returns.append(r)
+                oos_bar_returns_by_time[cur_pt.time.isoformat()] = round(r, 8)
     is_bar_returns = _equity_returns(ins.equity_curve)
-    full_bar_returns = is_bar_returns + oos_bar_returns
 
     fold_returns = [result.metrics.get("total_return") for _, _, _, result in fold_results]
     compounded_return = Decimal("1")
@@ -662,13 +669,61 @@ def evaluate_factor_strategy(
         "beta": ab["beta"],
     }
 
+    def _in_fold_purged_evaluator(
+        train_indices: tuple[int, ...],
+        test_indices: tuple[int, ...],
+    ) -> list[float]:
+        """Fit factor weights strictly on train_indices and backtest on test_indices (A07)."""
+        if not train_indices or len(test_indices) < 4:
+            return []
+        test_start_idx = test_indices[0]
+        test_end_idx = test_indices[-1] + 1
+        train_candles = [candles[i] for i in train_indices]
+        test_candles = candles[test_start_idx:test_end_idx]
+        if weighting_mode == "dynamic_icir" and len(train_candles) >= 20:
+            fold_combo = optimize_factor_combination(
+                eligible_records,
+                train_candles,
+                train_end=len(train_candles),
+            )
+            fold_weights = fold_combo.get("weights") or None
+        else:
+            fold_weights = None
+        fold_signal_map = _build_consensus(
+            eligible_records,
+            candles[:test_end_idx],
+            factor_weights=fold_weights,
+        )
+        fold_strat = _FactorConsensusStrategy(
+            fold_signal_map,
+            kind=strategy_kind,
+            threshold=threshold,
+            direction_mode=direction_mode,
+            min_candles=2 if strategy_kind in {"trend_confirmation", "regime_adaptive_blend"} else 1,
+        )
+        fold_fund = {
+            index - test_start_idx: rate
+            for index, rate in (funding_rate_by_index or {}).items()
+            if test_start_idx <= index < test_end_idx
+        }
+        fold_bt = run_backtest(
+            test_candles,
+            fold_strat,
+            BacktestConfig(**base_config, funding_rate_by_index=fold_fund),
+        )
+        if fold_bt.error:
+            return []
+        return _equity_returns(fold_bt.equity_curve)
+
     purged_cv_report = evaluate_purged_cv(
-        full_bar_returns,
+        candles,
+        evaluator=_in_fold_purged_evaluator,
         n_splits=5,
         label_horizon_bars=2,
         embargo_pct=0.01,
         periods_per_year=periods_per_year,
     )
+    purged_cv_report["in_fold_fitted"] = True
     skew, kurt = sample_moments(oos_bar_returns)
     dsr_report = (
         deflated_sharpe_ratio(
@@ -686,6 +741,7 @@ def evaluate_factor_strategy(
         purged_cv=purged_cv_report,
         pbo_report=pbo_report,
         dsr_report=dsr_report if n_search_trials > 1 else None,
+        require_pbo=bool(enforce_overfitting_gate),
     )
 
     marginal_summary = None
@@ -732,6 +788,7 @@ def evaluate_factor_strategy(
         "in_sample": _json_safe({**ins.metrics, "equity_points": len(ins.equity_curve)}),
         "out_of_sample": _json_safe(oos_metrics),
         "oos_bar_returns": [round(r, 8) for r in oos_bar_returns],
+        "oos_bar_returns_by_time": oos_bar_returns_by_time,
         "is_bar_returns": [round(r, 8) for r in is_bar_returns],
         "walk_forward": walk_forward,
         "assumptions": {
