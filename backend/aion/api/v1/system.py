@@ -249,3 +249,145 @@ async def set_control(
         {"action": payload.action, "enabled": payload.enabled, "reason": payload.reason},
     )
     return ControlStateOut.model_validate(state)
+
+
+_VENUE_REGISTRY = None
+
+
+def _get_venue_registry() -> Any:
+    global _VENUE_REGISTRY
+    if _VENUE_REGISTRY is None:
+        from aion.exchange.venue import MarketRiskIsolationRegistry
+
+        _VENUE_REGISTRY = MarketRiskIsolationRegistry()
+    return _VENUE_REGISTRY
+
+
+class BudgetItemIn(AionModel):
+    strategy_id: str = Field(min_length=1, max_length=96)
+    venue_id: str = Field(default="binance_usdm", max_length=48)
+    symbol: str = Field(default="BTCUSDT", max_length=32)
+    priority_score: float = Field(default=1.0, ge=0.0, le=100.0)
+    requested_exposure_usd: float = Field(gt=0.0, le=1_000_000.0)
+    current_exposure_usd: float = Field(default=0.0, ge=0.0, le=1_000_000.0)
+
+
+class BudgetAllocationIn(AionModel):
+    account_max_exposure_usd: float = Field(default=3000.0, gt=0.0, le=1_000_000.0)
+    account_daily_loss_limit_usd: float = Field(default=100.0, gt=0.0, le=100_000.0)
+    existing_reserved_exposure_usd: float = Field(default=0.0, ge=0.0, le=1_000_000.0)
+    requests: list[BudgetItemIn] = Field(default_factory=list, max_length=50)
+
+
+class VenueIsolationRequest(AionModel):
+    venue_id: str = Field(min_length=1, max_length=48)
+    isolate: bool = True
+    reason: str = Field(default="MANUAL_ISOLATION", max_length=128)
+
+
+@router.get("/observability")
+async def get_observability(
+    settings: SettingsDep,
+    db: DbSession,
+    user: CurrentUser,
+) -> dict[str, Any]:
+    """Production observability snapshot: business gauges, host health, SLO alerts,
+    and mainnet canary/takeover runbook (PHASE 07 — v2.20).
+    """
+    from aion.services.observability import (
+        build_release_and_incident_runbook,
+        collect_business_metrics,
+        evaluate_production_alerts,
+    )
+
+    metrics_map = await collect_business_metrics(db)
+    alerts = evaluate_production_alerts(metrics_map)
+    runbook = build_release_and_incident_runbook(
+        mainnet_unlocked=settings.mainnet_enabled,
+        current_version=__version__,
+    )
+    return {
+        "status": "critical" if any(a["severity"] == "CRITICAL" for a in alerts) else ("warn" if alerts else "ok"),
+        "metrics": metrics_map,
+        "alerts": alerts,
+        "runbook": runbook,
+        "checked_at": utcnow().isoformat(),
+    }
+
+
+@router.get("/venues")
+async def get_venues(user: CurrentUser) -> dict[str, Any]:
+    """List multi-market venue adapters, capabilities, and market-isolation health (PHASE 08 — v2.21)."""
+    from aion.exchange.venue import DEFAULT_VENUE_ADAPTERS
+
+    registry = _get_venue_registry()
+    health_by_id = {item["venue_id"]: item for item in registry.snapshot()}
+    venues: list[dict[str, Any]] = []
+    for vid, adapter in sorted(DEFAULT_VENUE_ADAPTERS.items()):
+        caps = adapter.capabilities
+        h = health_by_id.get(vid, {"isolated": False, "reason": None, "consecutive_errors": 0})
+        venues.append({
+            "venue_id": caps.venue_id,
+            "market_kind": caps.market_kind.value,
+            "supports_short": caps.supports_short,
+            "supports_leverage": caps.supports_leverage,
+            "supports_algo_protection": caps.supports_algo_protection,
+            "supports_order_amendment": caps.supports_order_amendment,
+            "maker_fee_bps": str(caps.maker_fee_bps),
+            "taker_fee_bps": str(caps.taker_fee_bps),
+            "isolated": h["isolated"],
+            "isolation_reason": h["reason"],
+            "consecutive_errors": h["consecutive_errors"],
+        })
+    return {"venues": venues, "count": len(venues)}
+
+
+@router.post("/venues/isolate")
+async def set_venue_isolation(
+    payload: VenueIsolationRequest,
+    admin: AdminUser,
+) -> dict[str, Any]:
+    """Isolate or restore a venue in the market risk-isolation registry (admin-only)."""
+    registry = _get_venue_registry()
+    if payload.isolate:
+        for _ in range(registry.error_threshold):
+            state = registry.record_venue_error(payload.venue_id, payload.reason)
+    else:
+        state = registry.record_venue_healthy(payload.venue_id)
+    return {
+        "venue_id": state.venue_id,
+        "isolated": state.isolated,
+        "reason": state.reason,
+        "consecutive_errors": state.consecutive_errors,
+    }
+
+
+@router.post("/venues/allocate-budgets")
+async def post_allocate_strategy_budgets(
+    payload: BudgetAllocationIn,
+    user: CurrentUser,
+) -> dict[str, Any]:
+    """Compute non-overlapping multi-strategy exposure & daily-loss budget slices (PHASE 08 — v2.21)."""
+    from decimal import Decimal
+
+    from aion.exchange.venue import StrategyBudgetRequest, allocate_multi_strategy_budgets
+
+    reqs = [
+        StrategyBudgetRequest(
+            strategy_id=item.strategy_id,
+            venue_id=item.venue_id,
+            symbol=item.symbol,
+            priority_score=item.priority_score,
+            requested_exposure_usd=Decimal(str(item.requested_exposure_usd)),
+            current_exposure_usd=Decimal(str(item.current_exposure_usd)),
+        )
+        for item in payload.requests
+    ]
+    return allocate_multi_strategy_budgets(
+        reqs,
+        account_max_exposure_usd=Decimal(str(payload.account_max_exposure_usd)),
+        account_daily_loss_limit_usd=Decimal(str(payload.account_daily_loss_limit_usd)),
+        venue_registry=_get_venue_registry(),
+        existing_reserved_exposure_usd=Decimal(str(payload.existing_reserved_exposure_usd)),
+    )
+

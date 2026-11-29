@@ -259,7 +259,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.get("/metrics", include_in_schema=False)
     async def metrics(request: Request) -> PlainTextResponse:
-        """Minimal Prometheus exposition (aggregate counts only).
+        """Business & host Prometheus exposition (PHASE 07 — v2.20).
 
         Disabled by default: set ``AION_METRICS_TOKEN`` and have the scraper
         send ``X-Metrics-Token`` to expose it (audit BUG-23 —运营指标不再裸奔).
@@ -267,48 +267,20 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         token = os.environ.get("AION_METRICS_TOKEN", "")
         if not token or request.headers.get("x-metrics-token") != token:
             return PlainTextResponse("metrics disabled\n", status_code=404)
-        from sqlalchemy import func, select
-
         from aion.core.db import get_sessionmaker
-        from aion.models import (
-            AutopilotConfig,
-            LivePosition,
-            Order,
-            PaperPosition,
-            TradeOutcome,
-            User,
+        from aion.services.observability import (
+            collect_business_metrics,
+            collect_host_resource_metrics,
+            format_prometheus_exposition,
         )
 
-        lines: list[str] = ["# HELP aion_up 1 when the process is serving", "# TYPE aion_up gauge", "aion_up 1"]
         try:
             async with get_sessionmaker()() as session:
-                async def count(model: Any, *where: Any) -> int:
-                    stmt = select(func.count()).select_from(model)
-                    for condition in where:
-                        stmt = stmt.where(condition)
-                    return int((await session.execute(stmt)).scalar_one())
-
-                values = {
-                    "users_total": await count(User),
-                    "autopilot_enabled": await count(AutopilotConfig, AutopilotConfig.enabled.is_(True)),
-                    "auto_execute_enabled": await count(
-                        AutopilotConfig, AutopilotConfig.auto_execute.is_(True)
-                    ),
-                    "live_positions_open": await count(
-                        LivePosition, LivePosition.status == "OPEN"
-                    ),
-                    "paper_positions_open": await count(
-                        PaperPosition, PaperPosition.status == "OPEN"
-                    ),
-                    "orders_total": await count(Order),
-                    "trade_outcomes_total": await count(TradeOutcome),
-                }
-                for name, value in values.items():
-                    lines.append(f"# TYPE aion_{name} gauge")
-                    lines.append(f"aion_{name} {value}")
+                values = await collect_business_metrics(session)
+                return PlainTextResponse(format_prometheus_exposition(values))
         except Exception:  # noqa: BLE001 - metrics must not fail requests
-            lines.append("# database unavailable")
-        return PlainTextResponse("\n".join(lines) + "\n")
+            fallback = format_prometheus_exposition(collect_host_resource_metrics())
+            return PlainTextResponse(fallback + "# database unavailable\n")
 
     @app.get("/healthz", tags=["health"])
     async def healthz() -> dict[str, str]:
