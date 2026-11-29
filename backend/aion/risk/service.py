@@ -37,6 +37,7 @@ from aion.models import (
     TradingControlState,
 )
 from aion.models.base import utcnow
+from aion.quant.data_quality import evaluate_clock_skew
 from aion.risk.engine import (
     ControlsView,
     IntentKind,
@@ -314,7 +315,14 @@ async def build_context(
         # DATA_QUALITY blocks the entry (follow-up audit #10). The snapshot
         # price check is the DB-side data-quality gate (audit BUG-11).
         data_quality_ok=(
-            market is not None and D(market.last_price) > 0 and book_ok
+            market is not None
+            and D(market.last_price) > 0
+            and book_ok
+            and (
+                getattr(market, "source_ts", None) is None
+                or getattr(market, "captured_at", None) is None
+                or evaluate_clock_skew(market.source_ts, market.captured_at).within_tolerance
+            )
         ),
         exchange_connected=await _exchange_connected(db, mode, user_id),
         reconciliation_blocking=await _reconciliation_blocking(db, mode, user_id),
@@ -360,15 +368,23 @@ def _intent_view(intent: TradeIntent, reference_price: Decimal | None) -> Intent
 
 
 async def _symbol_return_series(
-    db: AsyncSession, symbols: Sequence[str], *, interval: str = "1h", limit: int = 90
-) -> dict[str, list[float]]:
+    db: AsyncSession,
+    symbols: Sequence[str],
+    *,
+    interval: str = "1h",
+    limit: int = 90,
+    max_staleness_seconds: int = 7200,
+) -> dict[str, dict[dt.datetime, float]]:
+    """Load UTC timestamp-indexed bar returns for VaR and correlation alignment (A11)."""
     from aion.models.market import MarketCandle
 
-    out: dict[str, list[float]] = {}
+    interval_seconds = 3600 if interval == "1h" else (900 if interval == "15m" else 3600)
+    now_utc = dt.datetime.now(dt.UTC)
+    out: dict[str, dict[dt.datetime, float]] = {}
     for sym in sorted({s.upper() for s in symbols if s}):
         rows = (
             await db.execute(
-                select(MarketCandle.close)
+                select(MarketCandle.open_time, MarketCandle.close)
                 .where(
                     MarketCandle.symbol == sym,
                     MarketCandle.interval == interval,
@@ -377,14 +393,30 @@ async def _symbol_return_series(
                 .order_by(MarketCandle.open_time.desc())
                 .limit(limit)
             )
-        ).scalars().all()
-        closes = [float(c) for c in reversed(rows) if c is not None and D(c) > 0]
-        if len(closes) >= 3:
-            out[sym] = [
-                (closes[i] / closes[i - 1]) - 1.0
-                for i in range(1, len(closes))
-                if closes[i - 1] > 0
-            ]
+        ).all()
+        ordered = [
+            (
+                ts.astimezone(dt.UTC) if ts.tzinfo is not None else ts.replace(tzinfo=dt.UTC),
+                float(close),
+            )
+            for ts, close in reversed(rows)
+            if ts is not None and close is not None and D(close) > 0
+        ]
+        if len(ordered) < 3:
+            continue
+        latest_ts = ordered[-1][0]
+        if max_staleness_seconds > 0 and (now_utc - latest_ts).total_seconds() > max_staleness_seconds:
+            # Stale symbol history is excluded so portfolio VaR falls back conservatively.
+            continue
+        returns_by_ts: dict[dt.datetime, float] = {}
+        for i in range(1, len(ordered)):
+            prev_ts, prev_close = ordered[i - 1]
+            cur_ts, cur_close = ordered[i]
+            gap_s = (cur_ts - prev_ts).total_seconds()
+            if prev_close > 0 and 0 < gap_s <= interval_seconds * 1.5:
+                returns_by_ts[cur_ts] = (cur_close / prev_close) - 1.0
+        if len(returns_by_ts) >= 2:
+            out[sym] = returns_by_ts
     return out
 
 

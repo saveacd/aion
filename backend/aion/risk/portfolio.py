@@ -84,6 +84,57 @@ def _aggregate_signed_by_symbol(exposures: Sequence[SignedExposure]) -> dict[str
     return {sym: val for sym, val in by_sym.items() if abs(val) > 1e-9}
 
 
+def _is_timestamp_map(series: Any) -> bool:
+    return isinstance(series, Mapping)
+
+
+def _aligned_pair_returns(
+    s1: Sequence[float | Decimal] | Mapping[Any, float | Decimal],
+    s2: Sequence[float | Decimal] | Mapping[Any, float | Decimal],
+    *,
+    window: int,
+) -> tuple[list[float], list[float]]:
+    """Align two return streams by UTC timestamp intersection when keyed by time (A11)."""
+    if _is_timestamp_map(s1) and _is_timestamp_map(s2):
+        common = sorted(set(s1.keys()) & set(s2.keys()))
+        if window > 0:
+            common = common[-window:]
+        return [float(s1[ts]) for ts in common], [float(s2[ts]) for ts in common]
+    a = [float(x) for x in (s1.values() if _is_timestamp_map(s1) else s1)]
+    b = [float(x) for x in (s2.values() if _is_timestamp_map(s2) else s2)]
+    return a[-window:], b[-window:]
+
+
+def _aligned_multi_returns(
+    return_series_by_symbol: Mapping[str, Sequence[float | Decimal] | Mapping[Any, float | Decimal]],
+    symbols: Sequence[str],
+) -> tuple[dict[str, list[float]], str]:
+    """Align multiple symbol return series by UTC timestamp intersection when available (A11)."""
+    if not symbols:
+        return {}, "empty"
+    all_maps = all(_is_timestamp_map(return_series_by_symbol.get(sym)) for sym in symbols)
+    if all_maps:
+        common = sorted(set.intersection(*(set(return_series_by_symbol[sym].keys()) for sym in symbols)))  # type: ignore[union-attr]
+        return (
+            {sym: [float(return_series_by_symbol[sym][ts]) for ts in common] for sym in symbols},  # type: ignore[index]
+            "timestamp_intersection",
+        )
+    # Mixed or positional sequence fallback (legacy unit tests).
+    seqs = {
+        sym: [
+            float(x)
+            for x in (
+                [return_series_by_symbol[sym][ts] for ts in sorted(return_series_by_symbol[sym].keys())]  # type: ignore[union-attr]
+                if _is_timestamp_map(return_series_by_symbol.get(sym))
+                else return_series_by_symbol.get(sym, ())
+            )
+        ]
+        for sym in symbols
+    }
+    min_len = min((len(v) for v in seqs.values()), default=0)
+    return {sym: seqs[sym][-min_len:] if min_len > 0 else [] for sym in symbols}, "positional"
+
+
 def compute_correlation_matrix(
     return_series_by_symbol: Mapping[str, Sequence[float | Decimal]],
     *,
@@ -105,11 +156,15 @@ def compute_correlation_matrix(
             "effective_uncorrelated_bets": 0.0,
         }
 
-    clean = {sym: [float(x) for x in return_series_by_symbol[sym]] for sym in symbols}
     matrix: dict[str, dict[str, float]] = {sym: {} for sym in symbols}
     off_diag_long: list[float] = []
     off_diag_short: list[float] = []
     frob_sq = 0.0
+    alignment_mode = (
+        "timestamp_intersection"
+        if all(_is_timestamp_map(return_series_by_symbol[sym]) for sym in symbols)
+        else "positional"
+    )
 
     for i, s1 in enumerate(symbols):
         for j, s2 in enumerate(symbols):
@@ -117,15 +172,23 @@ def compute_correlation_matrix(
                 matrix[s1][s2] = 1.0
                 frob_sq += 1.0
             else:
-                r_long = _pearson(clean[s1][-long_window:], clean[s2][-long_window:])
+                a_long, b_long = _aligned_pair_returns(
+                    return_series_by_symbol[s1],
+                    return_series_by_symbol[s2],
+                    window=long_window,
+                )
+                r_long = _pearson(a_long, b_long)
                 matrix[s1][s2] = round(r_long, 6)
                 frob_sq += r_long * r_long
                 if i < j:
                     off_diag_long.append(r_long)
-                    if len(clean[s1]) >= short_window and len(clean[s2]) >= short_window:
-                        off_diag_short.append(
-                            _pearson(clean[s1][-short_window:], clean[s2][-short_window:])
-                        )
+                    a_short, b_short = _aligned_pair_returns(
+                        return_series_by_symbol[s1],
+                        return_series_by_symbol[s2],
+                        window=short_window,
+                    )
+                    if len(a_short) >= short_window and len(b_short) >= short_window:
+                        off_diag_short.append(_pearson(a_short, b_short))
 
     max_corr = max(off_diag_long) if off_diag_long else 0.0
     avg_long = statistics.fmean(off_diag_long) if off_diag_long else 0.0
@@ -144,6 +207,7 @@ def compute_correlation_matrix(
         "correlation_spike_delta": round(spike_delta, 6),
         "correlation_spike_detected": spike_detected,
         "effective_uncorrelated_bets": round(effective_bets, 4),
+        "alignment_mode": alignment_mode,
     }
 
 
@@ -172,9 +236,10 @@ def compute_portfolio_var_es(
         }
 
     present = [sym for sym in by_sym if len(return_series_by_symbol.get(sym, ())) >= 10]
-    if len(present) == len(by_sym):
-        min_len = min(len(return_series_by_symbol[sym]) for sym in present)
-        aligned = {sym: [float(x) for x in return_series_by_symbol[sym][-min_len:]] for sym in present}
+    aligned_all, alignment_mode = _aligned_multi_returns(return_series_by_symbol, present) if len(present) == len(by_sym) else ({}, "fallback")
+    min_len = min((len(v) for v in aligned_all.values()), default=0) if aligned_all else 0
+    if len(present) == len(by_sym) and min_len >= 10:
+        aligned = aligned_all
         pnl_series = [
             math.fsum(by_sym[sym] * aligned[sym][t] for sym in present)
             for t in range(min_len)
@@ -225,6 +290,7 @@ def compute_portfolio_var_es(
         "annualized_volatility": round(ann_vol, 6),
         "diversification_ratio": round(div_ratio, 4),
         "observations": obs_count,
+        "alignment_mode": alignment_mode,
     }
 
 
@@ -286,7 +352,8 @@ def run_portfolio_stress_tests(
 
     vols: dict[str, float] = {}
     for sym in by_sym:
-        ser = [float(x) for x in (return_series_by_symbol or {}).get(sym, ())]
+        raw_ser = (return_series_by_symbol or {}).get(sym, ())
+        ser = [float(x) for x in (raw_ser.values() if _is_timestamp_map(raw_ser) else raw_ser)]
         vols[sym] = max(0.03, _sample_std(ser)) if len(ser) >= 5 else 0.05
 
     slippage_haircut = gross_usd * 0.0030  # 30 bps crisis liquidity haircut
