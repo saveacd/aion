@@ -73,24 +73,56 @@ def build_data_quality_scorecard(
     interval_seconds: int,
     as_of: dt.datetime | None = None,
     exchange_time: dt.datetime | None = None,
+    snapshot_captured_at: dt.datetime | None = None,
+    require_exchange_time: bool = False,
     max_staleness_seconds: float = 180.0,
     outlier_return_threshold: float = 0.35,
     microstructure_counts: Mapping[str, int] | None = None,
 ) -> dict[str, Any]:
-    """Compute a 0–100 deterministic data quality scorecard and alert list."""
+    """Compute a 0–100 deterministic data quality scorecard and alert list.
+
+    Separates exchange-vs-local clock skew (``exchange_time`` vs ``snapshot_captured_at``)
+    from feed latency / snapshot staleness (``now`` vs ``snapshot_captured_at``), and
+    never synthesizes zero clock skew when ``exchange_time`` is missing (A12).
+    """
     now = as_of or dt.datetime.now(dt.UTC)
     if now.tzinfo is None:
         now = now.replace(tzinfo=dt.UTC)
 
+    cap_ts = snapshot_captured_at
+    if cap_ts is not None and cap_ts.tzinfo is None:
+        cap_ts = cap_ts.replace(tzinfo=dt.UTC)
+
     alerts: list[dict[str, Any]] = []
-    clock = evaluate_clock_skew(exchange_time or now, now)
-    if clock.severity != "OK":
+    if exchange_time is None:
+        clock = ClockSkewStatus(
+            skew_ms=float("nan"),
+            severity="CRITICAL" if require_exchange_time else "UNVERIFIED",
+            within_tolerance=not require_exchange_time,
+            message="Exchange timestamp missing; clock skew unverified.",
+        )
         alerts.append({
-            "code": "CLOCK_SKEW_CRITICAL" if not clock.within_tolerance else "CLOCK_SKEW_WARN",
-            "severity": clock.severity,
+            "code": "EXCHANGE_TIME_MISSING",
+            "severity": "CRITICAL" if require_exchange_time else "WARN",
             "message": clock.message,
-            "skew_ms": clock.skew_ms if math.isfinite(clock.skew_ms) else None,
+            "skew_ms": None,
         })
+    else:
+        # Compare exchange_time against the local clock when that snapshot was captured,
+        # so an old snapshot is classified as feed staleness rather than clock drift (A12).
+        clock_ref = cap_ts or now
+        clock = evaluate_clock_skew(exchange_time, clock_ref)
+        if clock.severity != "OK":
+            alerts.append({
+                "code": "CLOCK_SKEW_CRITICAL" if not clock.within_tolerance else "CLOCK_SKEW_WARN",
+                "severity": clock.severity,
+                "message": clock.message,
+                "skew_ms": clock.skew_ms if math.isfinite(clock.skew_ms) else None,
+            })
+
+    snapshot_staleness_seconds: float | None = (
+        max(0.0, (now - cap_ts).total_seconds()) if cap_ts is not None else None
+    )
 
     n = len(candles)
     if n == 0:
@@ -177,7 +209,12 @@ def build_data_quality_scorecard(
 
     last_open = _open_time(candles[-1])
     last_close = last_open + dt.timedelta(seconds=max(1, interval_seconds))
-    staleness_seconds = max(0.0, (now - last_close).total_seconds())
+    candle_staleness_seconds = max(0.0, (now - last_close).total_seconds())
+    staleness_seconds = (
+        max(candle_staleness_seconds, snapshot_staleness_seconds)
+        if snapshot_staleness_seconds is not None
+        else candle_staleness_seconds
+    )
     stale_feed = staleness_seconds > max_staleness_seconds
 
     if duplicates:
@@ -199,6 +236,7 @@ def build_data_quality_scorecard(
             "code": "STALE_MARKET_FEED",
             "severity": "WARN",
             "staleness_seconds": round(staleness_seconds, 2),
+            "snapshot_staleness_seconds": round(snapshot_staleness_seconds, 2) if snapshot_staleness_seconds is not None else None,
         })
 
     micro = dict(microstructure_counts or {})
@@ -247,6 +285,9 @@ def build_data_quality_scorecard(
         "sample_count": n,
         "median_abs_return": round(statistics.median(returns_abs), 6) if returns_abs else 0.0,
         "staleness_seconds": round(staleness_seconds, 2),
+        "snapshot_staleness_seconds": (
+            round(snapshot_staleness_seconds, 2) if snapshot_staleness_seconds is not None else None
+        ),
         "clock_skew": {
             "skew_ms": clock.skew_ms if math.isfinite(clock.skew_ms) else None,
             "severity": clock.severity,

@@ -79,11 +79,21 @@ def freeze_candles(
         observed = dt.datetime.fromisoformat(row["end"])
         if not dt.timedelta(0) <= candle.close_time - observed <= dt.timedelta(milliseconds=1):
             issues.append({"code": "CLOSE_TIMESTAMP_MISMATCH", "index": i})
+    from aion.quant.data_quality import build_data_quality_scorecard
+
+    scorecard = build_data_quality_scorecard(
+        candles,
+        interval_seconds=period,
+        as_of=as_of,
+        exchange_time=None,
+        max_staleness_seconds=float(period * 4),
+    )
     quality = {
-        "eligible": bool(candles) and not issues and not gaps,
+        "eligible": bool(candles) and not issues and not gaps and scorecard["grade"] != "BLOCKED",
         "issues": issues,
         "gaps": [{"start": gap.start.isoformat(), "end": gap.end.isoformat(), "missing": gap.missing} for gap in gaps],
         "samples": len(candles),
+        "scorecard": scorecard,
     }
     return {**manifest, "dataset_id": digest, "quality": quality}
 

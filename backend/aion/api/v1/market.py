@@ -411,12 +411,14 @@ async def market_data_quality(
         ),
     }
     now = utcnow()
-    ex_ts = latest_snap.source_ts if (latest_snap and latest_snap.source_ts) else now
+    ex_ts = latest_snap.source_ts if (latest_snap and latest_snap.source_ts) else None
+    cap_ts = latest_snap.captured_at if latest_snap else None
     scorecard = build_data_quality_scorecard(
         rows,
         interval_seconds=INTERVAL_SECONDS[interval],
         as_of=now,
         exchange_time=ex_ts,
+        snapshot_captured_at=cap_ts,
         max_staleness_seconds=float(INTERVAL_SECONDS[interval] + settings.market_stale_seconds),
         microstructure_counts=micro_counts,
     )
