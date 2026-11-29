@@ -1,15 +1,25 @@
 """Research lab and isolated PAPER ledger APIs (never call the exchange)."""
 from __future__ import annotations
+
 import datetime as dt
 import uuid
 from decimal import Decimal
 from typing import Any, Literal
+
 from fastapi import APIRouter, Query, Request
 from pydantic import Field
 from sqlalchemy import select
+
 from aion.api.deps import CurrentUser, DbSession, record_audit
 from aion.core.errors import AppError, ErrorCode
-from aion.models.research import StrategyCandidate, PaperStrategySession, PaperTradeRecord, FactorEnsembleVersion, StrategyApproval, StrategyBacktest
+from aion.models.research import (
+    FactorEnsembleVersion,
+    PaperStrategySession,
+    PaperTradeRecord,
+    StrategyApproval,
+    StrategyBacktest,
+    StrategyCandidate,
+)
 from aion.schemas.common import AionModel, ORMModel
 
 router = APIRouter(prefix="/research-lab", tags=["research-lab"])
@@ -298,6 +308,8 @@ async def compare_strategy_candidates(user: CurrentUser, db: DbSession):
             "passed": bool(gate.get("passed")), "score": gate.get("score", 0),
             "in_sample": backtest.get("in_sample", {}),
             "out_of_sample": backtest.get("out_of_sample", {}),
+            "overfitting": backtest.get("overfitting") or gate.get("overfitting") or {},
+            "marginal_contribution": backtest.get("marginal_contribution") or gate.get("marginal_contribution"),
             "walk_forward": backtest.get("walk_forward", []),
             "paper": ({
                 "session_id": str(paper.id), "status": paper.status,
@@ -309,6 +321,18 @@ async def compare_strategy_candidates(user: CurrentUser, db: DbSession):
     results.sort(key=lambda row: (bool(row["passed"]), float(row["score"] or 0),
                                   int((row["out_of_sample"] or {}).get("trade_count", 0))), reverse=True)
     return results
+
+
+@router.get("/arena")
+async def get_champion_challenger_arena(
+    user: CurrentUser,
+    db: DbSession,
+    symbol: str | None = Query(default=None, max_length=32),
+):
+    """Return Champion–Challenger leaderboard with PBO, Purged CV, and marginal contribution."""
+    from aion.services.strategy_governance import run_champion_challenger_arena
+
+    return await run_champion_challenger_arena(db, user_id=user.id, symbol=symbol)
 
 
 @router.get("/approvals")

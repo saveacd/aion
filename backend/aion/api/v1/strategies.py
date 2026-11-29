@@ -20,8 +20,8 @@ from aion.api.deps import (
 )
 from aion.core.errors import AppError, ErrorCode
 from aion.models.base import utcnow
-from aion.models.trading import STRATEGY_STATES, BacktestRun, Strategy, StrategyVersion, RiskPolicy
 from aion.models.research import StrategyApproval
+from aion.models.trading import STRATEGY_STATES, BacktestRun, RiskPolicy, Strategy, StrategyVersion
 from aion.schemas.common import AionModel, Money, ORMModel
 
 router = APIRouter(prefix="/strategies", tags=["strategies"])
@@ -473,3 +473,63 @@ async def rollback_strategy(
     )
     await db.commit()
     return StrategyOut.model_validate(strategy)
+
+
+class DecayCheckIn(AionModel):
+    max_drawdown_pct: float | None = Field(default=None, ge=0, le=100)
+    consecutive_losses: int | None = Field(default=None, ge=0, le=1000)
+    rolling_sharpe: float | None = Field(default=None, ge=-20, le=20)
+    trades: int = Field(default=0, ge=0, le=1000000)
+    realized_pnl: float | None = None
+
+
+@router.post("/{strategy_id}/decay-check")
+async def check_strategy_decay(
+    strategy_id: uuid.UUID,
+    payload: DecayCheckIn,
+    request: Request,
+    db: DbSession,
+    user: CurrentUser,
+) -> dict[str, Any]:
+    """Evaluate rolling strategy performance and auto-rollback or suspend on decay."""
+    from aion.services.strategy_governance import enforce_strategy_decay_governance
+
+    strategy = await _get_strategy(db, strategy_id, user)
+    policy = await db.scalar(
+        select(RiskPolicy)
+        .where(RiskPolicy.user_id == strategy.user_id, RiskPolicy.is_active.is_(True))
+        .order_by(RiskPolicy.updated_at.desc())
+        .limit(1)
+    )
+    dd_limit = float(policy.max_drawdown_pct) if policy is not None else 15.0
+    loss_limit = int(policy.max_consecutive_losses) if policy is not None else 5
+
+    outcome = await enforce_strategy_decay_governance(
+        db,
+        strategy_id=strategy.id,
+        user_id=strategy.user_id,
+        live_metrics=payload.model_dump(exclude_none=True),
+        max_drawdown_pct=dd_limit,
+        max_consecutive_losses=loss_limit,
+        actor=user.username,
+    )
+    if outcome.get("status") == "ENFORCED":
+        await record_audit(
+            db,
+            actor=user.username,
+            action="strategy.decay_enforced",
+            target=str(strategy.id),
+            before={
+                "state": outcome.get("prior_state"),
+                "active_version_id": outcome.get("prior_version_id"),
+            },
+            after={
+                "state": outcome.get("state"),
+                "active_version_id": outcome.get("active_version_id"),
+                "action": outcome.get("action"),
+                "triggers": (outcome.get("decay") or {}).get("triggers", []),
+            },
+            request=request,
+        )
+        await db.commit()
+    return outcome

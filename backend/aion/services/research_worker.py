@@ -159,13 +159,13 @@ async def process_one(session_factory: async_sessionmaker, settings) -> bool:
                 strategy_items = evolution.get("candidate_strategies", [])
                 active_factors = [f for f in factors if f.status == "ACTIVE"]
                 if candles and strategy_items:
-                    # The candidate family is deliberately bounded to three jobs;
-                    # each CPU backtest runs independently and cannot place orders.
+                    # Each CPU backtest runs independently and cannot place orders.
                     evaluated = await asyncio.gather(*(asyncio.to_thread(
                         evaluate_factor_strategy, active_factors, candles,
                         funding_rate_by_index=funding_by_index,
                         funding_history_complete=funding_complete,
                         strategy_kind=item.get("strategy_kind", "trend_confirmation"),
+                        weighting_mode=item.get("weighting_mode", "equal"),
                     ) for item in strategy_items))
                     strategy_evaluations = {
                         item.get("strategy_kind", "trend_confirmation"): result
@@ -177,6 +177,15 @@ async def process_one(session_factory: async_sessionmaker, settings) -> bool:
                             "status": "BLOCKED", "reason": "NO_CANDLES", "execution_enabled": False
                         } for item in strategy_items
                     }
+                from aion.quant.strategy_evolution import evaluate_champion_challenger
+                report["strategy_arena"] = evaluate_champion_challenger(
+                    None,
+                    [
+                        {"candidate_id": kind, "name": kind, **val}
+                        for kind, val in strategy_evaluations.items()
+                        if val.get("status") == "COMPLETED"
+                    ],
+                )
                 for item in strategy_items:
                     strategy_kind = item.get("strategy_kind", "trend_confirmation")
                     strategy_evaluation = strategy_evaluations[strategy_kind]

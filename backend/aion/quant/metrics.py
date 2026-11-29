@@ -189,3 +189,113 @@ def calmar(equity: Sequence[Number], periods_per_year: int = 365) -> float | Non
     periods = len(equity) - 1
     annualised = float(1.0 + float(tr)) ** (periods_per_year / periods) - 1.0
     return annualised / float(dd_pct / 100)
+
+
+def expected_shortfall(returns: Sequence[Number], alpha: float = 0.05) -> float | None:
+    """Historical Expected Shortfall (CVaR) as a positive tail-loss fraction."""
+    if not (0.0 < alpha < 1.0):
+        raise ValueError("alpha must be in (0, 1)")
+    xs = sorted(_floats(returns))
+    if len(xs) < 5:
+        return None
+    tail_count = max(1, math.ceil(len(xs) * alpha))
+    tail_mean = math.fsum(xs[:tail_count]) / tail_count
+    return max(0.0, -tail_mean)
+
+
+def turnover_ratio(trades: Sequence[object], average_equity: Number) -> float | None:
+    """Two-sided traded notional divided by average portfolio equity."""
+    eq = float(average_equity)
+    if eq <= 0:
+        return None
+    total_notional = 0.0
+    for trade in trades:
+        qty = float(getattr(trade, "quantity", 0) or 0)
+        entry = float(getattr(trade, "entry_price", 0) or 0)
+        exit_p = float(getattr(trade, "exit_price", entry) or entry)
+        if qty > 0 and entry > 0:
+            total_notional += qty * (entry + exit_p)
+    return total_notional / eq
+
+
+def net_alpha(
+    strategy_returns: Sequence[Number],
+    benchmark_returns: Sequence[Number],
+    *,
+    periods_per_year: int = 365,
+) -> dict[str, float | None]:
+    """Annualised Jensen alpha and OLS beta of net strategy returns vs benchmark."""
+    if periods_per_year <= 0:
+        raise ValueError("periods_per_year must be > 0")
+    ys = _floats(strategy_returns)
+    xs = _floats(benchmark_returns)
+    n = min(len(ys), len(xs))
+    if n < 3:
+        return {"alpha": None, "beta": None}
+    ys, xs = ys[:n], xs[:n]
+    mean_x = math.fsum(xs) / n
+    mean_y = math.fsum(ys) / n
+    var_x = math.fsum((x - mean_x) ** 2 for x in xs)
+    beta = (
+        math.fsum((x - mean_x) * (y - mean_y) for x, y in zip(xs, ys, strict=True)) / var_x
+        if var_x > 1e-18
+        else 0.0
+    )
+    alpha_period = mean_y - beta * mean_x
+    return {
+        "alpha": alpha_period * periods_per_year,
+        "beta": beta,
+    }
+
+
+def marginal_contribution(
+    portfolio_returns: Sequence[Number],
+    candidate_returns: Sequence[Number],
+    *,
+    candidate_weight: float = 0.20,
+    periods_per_year: int = 365,
+) -> dict[str, float | None]:
+    """Quantify incremental Sharpe, return, and tail-risk delta from adding a candidate."""
+    if not (0.0 < candidate_weight < 1.0):
+        raise ValueError("candidate_weight must be in (0, 1)")
+    base = _floats(portfolio_returns)
+    cand = _floats(candidate_returns)
+    n = min(len(base), len(cand))
+    if n < 5:
+        return {
+            "sharpe_delta": None,
+            "return_delta": None,
+            "es_delta": None,
+            "correlation": None,
+        }
+    base, cand = base[:n], cand[:n]
+    blended = [
+        (1.0 - candidate_weight) * b + candidate_weight * c
+        for b, c in zip(base, cand, strict=True)
+    ]
+    base_sr = sharpe(base, periods_per_year=periods_per_year)
+    blend_sr = sharpe(blended, periods_per_year=periods_per_year)
+    base_ret = (math.fsum(base) / n) * periods_per_year
+    blend_ret = (math.fsum(blended) / n) * periods_per_year
+    base_es = expected_shortfall(base)
+    blend_es = expected_shortfall(blended)
+
+    mean_b = math.fsum(base) / n
+    mean_c = math.fsum(cand) / n
+    std_b = _sample_std(base)
+    std_c = _sample_std(cand)
+    corr = (
+        math.fsum((b - mean_b) * (c - mean_c) for b, c in zip(base, cand, strict=True))
+        / ((n - 1) * std_b * std_c)
+        if std_b and std_c and std_b > 0 and std_c > 0
+        else 0.0
+    )
+    return {
+        "baseline_sharpe": base_sr,
+        "blended_sharpe": blend_sr,
+        "sharpe_delta": (blend_sr - base_sr) if (base_sr is not None and blend_sr is not None) else None,
+        "return_delta": blend_ret - base_ret,
+        "es_delta": (blend_es - base_es) if (base_es is not None and blend_es is not None) else None,
+        "correlation": max(-1.0, min(1.0, corr)),
+    }
+

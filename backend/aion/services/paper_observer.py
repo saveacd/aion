@@ -7,8 +7,8 @@ or submits exchange orders.
 from __future__ import annotations
 
 import datetime as dt
+from collections.abc import Sequence
 from decimal import Decimal
-from typing import Any, Sequence
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import async_sessionmaker
@@ -26,7 +26,7 @@ def paper_signal_for(kind: str, values: Sequence[float | None], threshold: float
     current = values[-1]
     if current is None:
         return "FLAT"
-    if kind == "trend_confirmation":
+    if kind in {"trend_confirmation", "regime_adaptive_blend"}:
         if len(values) < 2 or values[-2] is None:
             return "FLAT"
         previous = values[-2]
@@ -41,6 +41,11 @@ def paper_signal_for(kind: str, values: Sequence[float | None], threshold: float
         if abs(current) < threshold:
             return "FLAT"
         value = current
+    elif kind == "asymmetric_long_short":
+        if current > 0 and current >= threshold or current < 0 and abs(current) >= threshold * 1.25:
+            value = current
+        else:
+            return "FLAT"
     else:
         return "FLAT"
     return "LONG" if value > 0 else "SHORT"
@@ -52,6 +57,8 @@ def _profile(kind: str) -> tuple[Decimal, Decimal, Decimal]:
         "trend_confirmation": (D("0.50"), D("3"), D("6")),
         "range_reversion": (D("0.35"), D("1.5"), D("2.5")),
         "high_volatility_defensive": (D("0.20"), D("2"), D("4")),
+        "regime_adaptive_blend": (D("0.40"), D("2.5"), D("5")),
+        "asymmetric_long_short": (D("0.30"), D("2"), D("4.5")),
     }.get(kind, (D("0.10"), D("1"), D("1")))
 
 
@@ -79,7 +86,7 @@ async def process_paper_sessions(session_factory: async_sessionmaker) -> int:
     from aion.models.factors import FactorRecord
     from aion.models.market import MarketCandle
     from aion.models.research import PaperStrategySession, PaperTradeRecord, StrategyCandidate
-    from aion.quant.strategy_research import as_backtest_candles, _build_consensus
+    from aion.quant.strategy_research import _build_consensus, as_backtest_candles
 
     advanced = 0
     async with session_factory() as db:
@@ -124,8 +131,13 @@ async def process_paper_sessions(session_factory: async_sessionmaker) -> int:
             candles = as_backtest_candles(candles_rows)
             signals = _build_consensus(factors, candles)
             kind = str(spec.get("strategy_kind", "trend_confirmation"))
-            threshold = {"trend_confirmation": 0.18, "range_reversion": 0.22,
-                         "high_volatility_defensive": 0.65}.get(kind, 1.0)
+            threshold = float((spec.get("parameters") or {}).get("signal_threshold") or {
+                "trend_confirmation": 0.18,
+                "range_reversion": 0.22,
+                "high_volatility_defensive": 0.65,
+                "regime_adaptive_blend": 0.20,
+                "asymmetric_long_short": 0.24,
+            }.get(kind, 1.0))
             notional_fraction, stop_pct, target_pct = _profile(kind)
             last_raw = metrics.get("last_processed_candle")
             last_time = dt.datetime.fromisoformat(last_raw) if last_raw else None
