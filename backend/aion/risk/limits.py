@@ -26,6 +26,12 @@ ABSOLUTE: dict[str, Decimal] = {
     "min_margin_ratio": D("0.9"),
     "max_spread_bps": D("200"),
     "min_confidence": D("1"),
+    "max_portfolio_var_95_pct": D("25"),
+    "max_expected_shortfall_95_pct": D("35"),
+    "max_stress_loss_pct": D("75"),
+    "max_correlated_cluster_pct": D("100"),
+    "max_risk_budget_utilization_pct": D("100"),
+    "min_liquidation_buffer_pct": D("95"),
 }
 
 #: Lower bound per limit; 0 means "no explicit floor" except where noted.

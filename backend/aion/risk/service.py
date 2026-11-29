@@ -12,6 +12,7 @@ import contextlib
 import datetime as dt
 import time
 import uuid
+from collections.abc import Sequence
 from dataclasses import replace
 from decimal import Decimal
 from typing import Any
@@ -355,14 +356,156 @@ def _intent_view(intent: TradeIntent, reference_price: Decimal | None) -> Intent
     )
 
 
+async def _symbol_return_series(
+    db: AsyncSession, symbols: Sequence[str], *, interval: str = "1h", limit: int = 90
+) -> dict[str, list[float]]:
+    from aion.models.market import MarketCandle
+
+    out: dict[str, list[float]] = {}
+    for sym in sorted({s.upper() for s in symbols if s}):
+        rows = (
+            await db.execute(
+                select(MarketCandle.close)
+                .where(
+                    MarketCandle.symbol == sym,
+                    MarketCandle.interval == interval,
+                    MarketCandle.is_final.is_(True),
+                )
+                .order_by(MarketCandle.open_time.desc())
+                .limit(limit)
+            )
+        ).scalars().all()
+        closes = [float(c) for c in reversed(rows) if c is not None and D(c) > 0]
+        if len(closes) >= 3:
+            out[sym] = [
+                (closes[i] / closes[i - 1]) - 1.0
+                for i in range(1, len(closes))
+                if closes[i - 1] > 0
+            ]
+    return out
+
+
+async def build_portfolio_risk_report(
+    db: AsyncSession,
+    *,
+    mode: str,
+    user_id: uuid.UUID | None = None,
+    settings: Settings | None = None,
+    proposed_intent: Any | None = None,
+) -> dict[str, Any]:
+    """Compute portfolio VaR/ES, correlation matrix, stress tests, and dynamic risk budget."""
+    from aion.models.autopilot import PaperPosition
+    from aion.risk.portfolio import SignedExposure, evaluate_portfolio_intelligence
+
+    settings = settings or get_settings()
+    snapshot = await _latest_snapshot(db, mode, user_id)
+    positions = await _open_positions(db, mode, user_id)
+    policy = None
+    if user_id is not None:
+        policy = await db.scalar(
+            select(RiskPolicy)
+            .where(RiskPolicy.is_active.is_(True), RiskPolicy.user_id == user_id)
+            .limit(1)
+        )
+    limits = _limits_from_policy(policy)
+
+    exposures: list[SignedExposure] = [
+        SignedExposure(
+            symbol=p.symbol,
+            position_side=p.position_side,
+            notional_usd=abs(D(p.quantity)) * D(p.entry_price),
+        )
+        for p in positions
+    ]
+    equity_usd = D(snapshot.total_wallet_balance) if snapshot else D("0")
+    used_margin = D(snapshot.total_initial_margin) if snapshot else D("0")
+    margin_ratio = D(snapshot.margin_ratio) if snapshot and snapshot.margin_ratio else None
+    drawdown_pct = D(snapshot.drawdown_pct) if snapshot and snapshot.drawdown_pct else D("0")
+
+    if mode == "PAPER" and user_id is not None:
+        if equity_usd <= 0:
+            equity_usd = D("10000")
+        if not exposures:
+            paper_pos = (
+                await db.execute(
+                    select(PaperPosition).where(
+                        PaperPosition.user_id == user_id, PaperPosition.status == "OPEN"
+                    )
+                )
+            ).scalars().all()
+            exposures = [
+                SignedExposure(
+                    symbol=p.symbol,
+                    position_side=p.position_side,
+                    notional_usd=abs(D(p.quantity)) * D(p.entry_price),
+                )
+                for p in paper_pos
+            ]
+
+    symbols_to_load = {e.symbol for e in exposures} | set(settings.default_symbols[:4])
+    if proposed_intent is not None and getattr(proposed_intent, "symbol", None):
+        symbols_to_load.add(str(proposed_intent.symbol))
+
+    ret_series = await _symbol_return_series(db, tuple(symbols_to_load))
+    report = evaluate_portfolio_intelligence(
+        exposures,
+        ret_series,
+        equity_usd=equity_usd if equity_usd > 0 else D("10000"),
+        used_margin_usd=used_margin,
+        margin_ratio=margin_ratio,
+        drawdown_pct=drawdown_pct,
+        max_drawdown_pct=limits.max_drawdown_pct,
+        max_total_exposure_usd=limits.max_total_exposure_usd,
+        max_var_95_pct=limits.max_portfolio_var_95_pct,
+        proposed_intent=proposed_intent,
+        periods_per_year=365 * 24,
+    )
+    report["mode"] = mode
+    report["equity_usd"] = str(equity_usd)
+    report["limits"] = {
+        "max_portfolio_var_95_pct": str(limits.max_portfolio_var_95_pct),
+        "max_expected_shortfall_95_pct": str(limits.max_expected_shortfall_95_pct),
+        "max_stress_loss_pct": str(limits.max_stress_loss_pct),
+        "max_correlated_cluster_pct": str(limits.max_correlated_cluster_pct),
+        "max_risk_budget_utilization_pct": str(limits.max_risk_budget_utilization_pct),
+        "min_liquidation_buffer_pct": str(limits.min_liquidation_buffer_pct),
+    }
+    return report
+
+
 async def evaluate_intent(db: AsyncSession, intent: TradeIntent) -> RiskDecision:
     """Evaluate one persisted intent and store the decision. Returns the row."""
+    from aion.risk.portfolio import PortfolioRiskSnapshot, SignedExposure
+
     started = time.perf_counter()
     ctx, _limits = await build_context(
         db, symbol=intent.symbol, mode=intent.mode, user_id=intent.user_id
     )
     market = await _market_snapshot(db, intent.symbol)
     reference = D(market.last_price) if market is not None else None
+    if intent.intent_type not in ("EXIT", "REDUCE") and ctx.open_positions and ctx.equity_usd > 0:
+        try:
+            ref_p = D(intent.entry_price) if intent.entry_price is not None else reference
+            eff_notional = (
+                D(intent.notional_usd)
+                if intent.notional_usd is not None
+                else (D(intent.quantity) * ref_p if intent.quantity is not None and ref_p is not None else D("0"))
+            )
+            if eff_notional > 0:
+                intel = await build_portfolio_risk_report(
+                    db,
+                    mode=intent.mode,
+                    user_id=intent.user_id,
+                    proposed_intent=SignedExposure(
+                        symbol=intent.symbol,
+                        position_side=intent.position_side,
+                        notional_usd=eff_notional,
+                        strategy_id=str(intent.strategy_id) if intent.strategy_id else None,
+                    ),
+                )
+                ctx.portfolio_risk = intel["snapshot"]
+        except Exception:  # noqa: BLE001 - fail closed when portfolio service errors
+            ctx.portfolio_risk = PortfolioRiskSnapshot(service_healthy=False)
     return await _persist_intent_decision(db, intent, ctx, reference, started)
 
 

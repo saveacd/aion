@@ -51,6 +51,12 @@ class ReasonCode(StrEnum):
     MISSING_STOP_LOSS = "MISSING_STOP_LOSS"
     SPREAD_TOO_WIDE = "SPREAD_TOO_WIDE"
     LOW_CONFIDENCE = "LOW_CONFIDENCE"
+    PORTFOLIO_VAR_EXCEEDED = "PORTFOLIO_VAR_EXCEEDED"
+    EXPECTED_SHORTFALL_EXCEEDED = "EXPECTED_SHORTFALL_EXCEEDED"
+    CORRELATION_CONCENTRATION = "CORRELATION_CONCENTRATION"
+    STRESS_LOSS_EXCEEDED = "STRESS_LOSS_EXCEEDED"
+    RISK_BUDGET_EXCEEDED = "RISK_BUDGET_EXCEEDED"
+    LIQUIDATION_BUFFER_LOW = "LIQUIDATION_BUFFER_LOW"
     RISK_ENGINE_UNAVAILABLE = "RISK_ENGINE_UNAVAILABLE"
 
 
@@ -92,6 +98,12 @@ class RiskLimits:
     required_stop_loss: bool = True
     max_spread_bps: Decimal = D("15")
     min_confidence: Decimal = D("0.6")
+    max_portfolio_var_95_pct: Decimal = D("6")
+    max_expected_shortfall_95_pct: Decimal = D("9")
+    max_stress_loss_pct: Decimal = D("35")
+    max_correlated_cluster_pct: Decimal = D("80")
+    max_risk_budget_utilization_pct: Decimal = D("100")
+    min_liquidation_buffer_pct: Decimal = D("5")
 
 
 @dataclass(frozen=True, slots=True)
@@ -170,6 +182,7 @@ class RiskContext:
     exchange_connected: bool = False
     reconciliation_blocking: bool = False
     controls: ControlsView = field(default_factory=ControlsView)
+    portfolio_risk: object | None = None
     now: dt.datetime | None = None
 
     @property
@@ -323,6 +336,25 @@ class RiskEngine:
             ):
                 codes.append(ReasonCode.MARGIN_RATIO_LOW)
 
+            # --- 7. portfolio-level quantitative risk intelligence (v2.19) ----
+            if ctx.portfolio_risk is not None:
+                pr = ctx.portfolio_risk
+                if not getattr(pr, "service_healthy", True):
+                    codes.append(ReasonCode.RISK_ENGINE_UNAVAILABLE)
+                else:
+                    if D(str(getattr(pr, "projected_var_95_pct", 0))) > limits.max_portfolio_var_95_pct:
+                        codes.append(ReasonCode.PORTFOLIO_VAR_EXCEEDED)
+                    if D(str(getattr(pr, "projected_es_95_pct", 0))) > limits.max_expected_shortfall_95_pct:
+                        codes.append(ReasonCode.EXPECTED_SHORTFALL_EXCEEDED)
+                    if D(str(getattr(pr, "worst_stress_loss_pct", 0))) > limits.max_stress_loss_pct:
+                        codes.append(ReasonCode.STRESS_LOSS_EXCEEDED)
+                    if D(str(getattr(pr, "correlated_cluster_exposure_pct", 0))) > limits.max_correlated_cluster_pct:
+                        codes.append(ReasonCode.CORRELATION_CONCENTRATION)
+                    if D(str(getattr(pr, "risk_budget_utilization_pct", 0))) > limits.max_risk_budget_utilization_pct:
+                        codes.append(ReasonCode.RISK_BUDGET_EXCEEDED)
+                    if D(str(getattr(pr, "liquidation_buffer_pct", 100))) < limits.min_liquidation_buffer_pct:
+                        codes.append(ReasonCode.LIQUIDATION_BUFFER_LOW)
+
         checked["max_leverage"] = limits.max_leverage
         checked["requested_leverage"] = intent.requested_leverage
         checked["max_position_notional_usd"] = str(limits.max_position_notional_usd)
@@ -338,6 +370,21 @@ class RiskEngine:
         checked["market_age_seconds"] = ctx.market_age_seconds
         checked["kind"] = intent.kind.value
         checked["mode"] = ctx.mode
+
+        portfolio_snap: dict[str, object] | None = None
+        if ctx.portfolio_risk is not None:
+            pr = ctx.portfolio_risk
+            portfolio_snap = {
+                "service_healthy": bool(getattr(pr, "service_healthy", True)),
+                "projected_var_95_pct": str(getattr(pr, "projected_var_95_pct", "0")),
+                "projected_es_95_pct": str(getattr(pr, "projected_es_95_pct", "0")),
+                "worst_stress_loss_pct": str(getattr(pr, "worst_stress_loss_pct", "0")),
+                "correlated_cluster_exposure_pct": str(getattr(pr, "correlated_cluster_exposure_pct", "0")),
+                "risk_budget_utilization_pct": str(getattr(pr, "risk_budget_utilization_pct", "0")),
+                "liquidation_buffer_pct": str(getattr(pr, "liquidation_buffer_pct", "100")),
+                "volatility_target_scalar": str(getattr(pr, "volatility_target_scalar", "1")),
+                "correlation_spike_detected": bool(getattr(pr, "correlation_spike_detected", False)),
+            }
 
         snapshot = {
             "equity_usd": str(ctx.equity_usd),
@@ -356,6 +403,7 @@ class RiskEngine:
             },
             "exchange_connected": ctx.exchange_connected,
             "reconciliation_blocking": ctx.reconciliation_blocking,
+            "portfolio_risk": portfolio_snap,
         }
 
         unique = list(dict.fromkeys(codes))

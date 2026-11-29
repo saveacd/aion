@@ -297,3 +297,64 @@ async def list_events(
         limit=limit,
         offset=offset,
     )
+
+
+class StressExposureIn(AionModel):
+    symbol: str = Field(min_length=3, max_length=32)
+    position_side: str = Field(pattern=r"^(LONG|SHORT)$")
+    notional_usd: Money = Field(gt=0)
+    strategy_id: str | None = Field(default=None, max_length=96)
+
+
+class StressTestIn(AionModel):
+    equity_usd: Money = Field(gt=0)
+    used_margin_usd: Money = Field(default=Money("0"), ge=0)
+    exposures: list[StressExposureIn] = Field(min_length=1, max_length=50)
+
+
+@router.get("/portfolio")
+async def portfolio_risk_intelligence(
+    db: DbSession,
+    settings: SettingsDep,
+    user: CurrentUser,
+    mode: TradingMode | None = None,
+) -> dict[str, Any]:
+    """Return Portfolio VaR, Expected Shortfall, Correlation Matrix, Stress Tests,
+    Liquidation Buffer, and Dynamic Risk Budget for the current user and mode.
+    """
+    from aion.risk.service import build_portfolio_risk_report
+
+    resolved_mode = (mode or settings.resolve_trading_mode()).value
+    report = await build_portfolio_risk_report(
+        db, mode=resolved_mode, user_id=user.id, settings=settings
+    )
+    report.pop("snapshot", None)
+    return report
+
+
+@router.post("/stress-test")
+async def run_stress_test(
+    payload: StressTestIn,
+    db: DbSession,
+    user: CurrentUser,
+) -> dict[str, Any]:
+    """Run deterministic extreme market shock stress scenarios on a position book."""
+    from aion.risk.portfolio import SignedExposure, run_portfolio_stress_tests
+    from aion.risk.service import _symbol_return_series
+
+    exposures = [
+        SignedExposure(
+            symbol=item.symbol.upper(),
+            position_side=item.position_side,
+            notional_usd=item.notional_usd,
+            strategy_id=item.strategy_id,
+        )
+        for item in payload.exposures
+    ]
+    returns = await _symbol_return_series(db, [e.symbol for e in exposures])
+    return run_portfolio_stress_tests(
+        exposures,
+        equity_usd=payload.equity_usd,
+        used_margin_usd=payload.used_margin_usd,
+        return_series_by_symbol=returns,
+    )
