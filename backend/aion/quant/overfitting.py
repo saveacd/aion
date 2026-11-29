@@ -519,12 +519,23 @@ def assess_overfitting_gate(
     min_dsr: float = 0.60,
     min_purged_cv_sharpe: float = 0.0,
     max_fdr_q: float = 0.10,
+    require_pbo: bool = True,
+    require_purged_cv: bool = True,
 ) -> dict[str, Any]:
-    """Combine independent anti-overfitting diagnostics into a deterministic gate."""
+    """Combine independent anti-overfitting diagnostics into a deterministic gate.
+
+    Missing required evidence (PBO or Purged CV) leaves the gate in
+    ``PENDING_EVIDENCE`` with ``passed=False`` rather than silently passing (A07).
+    """
     failures: list[str] = []
+    missing_evidence: list[str] = []
 
     cv_sharpe = None
-    if purged_cv is not None:
+    if purged_cv is None:
+        if require_purged_cv:
+            missing_evidence.append("PURGED_CV_EVIDENCE_MISSING")
+            failures.append("PURGED_CV_EVIDENCE_MISSING")
+    else:
         if purged_cv.get("leakage_detected"):
             failures.append("PURGED_CV_LEAKAGE_DETECTED")
         cv_sharpe = purged_cv.get("mean_oos_sharpe")
@@ -534,7 +545,11 @@ def assess_overfitting_gate(
             failures.append("PURGED_CV_UNSTABLE_FOLDS")
 
     pbo_val = None
-    if pbo_report is not None:
+    if pbo_report is None:
+        if require_pbo:
+            missing_evidence.append("PBO_EVIDENCE_MISSING")
+            failures.append("PBO_EVIDENCE_MISSING")
+    else:
         pbo_val = pbo_report.get("pbo")
         if pbo_report.get("status") != "COMPLETED" or pbo_val is None or float(pbo_val) > max_pbo:
             failures.append("PBO_GATE_FAILED")
@@ -548,9 +563,18 @@ def assess_overfitting_gate(
     if fdr_q_value is not None and float(fdr_q_value) > max_fdr_q:
         failures.append("FDR_GATE_FAILED")
 
+    if not failures:
+        status = "PASSED"
+    elif missing_evidence and len(missing_evidence) == len(failures):
+        status = "PENDING_EVIDENCE"
+    else:
+        status = "FAILED"
+
     return {
+        "status": status,
         "passed": not failures,
         "failures": failures,
+        "missing_evidence": missing_evidence,
         "pbo": pbo_val,
         "dsr": dsr_val,
         "purged_cv_mean_sharpe": cv_sharpe,

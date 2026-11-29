@@ -53,34 +53,65 @@ class PortfolioBacktestResult:
     error: str | None = None
 
 
-def _cap_and_normalize(raw_weights: list[float], max_single_weight: float) -> list[float]:
+def _cap_and_normalize(
+    raw_weights: list[float],
+    max_single_weight: float,
+    *,
+    allow_cash_residual: bool = True,
+) -> list[float]:
+    """Enforce strict per-leg weight cap without re-normalizing above the cap (A09).
+
+    Any excess that cannot be absorbed by positive uncapped legs remains uninvested
+    as cash (``sum(weights) <= 1.0``) when ``allow_cash_residual=True``, or raises
+    ``ValueError`` when full investment is infeasible under ``max_single_weight``.
+    """
     n = len(raw_weights)
     if n == 0:
         return []
+    if not (0.0 < max_single_weight <= 1.0):
+        raise ValueError("max_single_weight must be in (0, 1]")
     if n == 1:
-        return [min(1.0, max_single_weight)]
-    effective_cap = max(max_single_weight, 1.0 / n)
-    total = math.fsum(max(0.0, w) for w in raw_weights)
-    weights = [max(0.0, w) / total for w in raw_weights] if total > 1e-18 else [1.0 / n] * n
+        w0 = min(1.0, max_single_weight)
+        if not allow_cash_residual and w0 < 1.0 - 1e-9:
+            raise ValueError("infeasible weight cap for single-leg portfolio")
+        return [w0]
 
-    for _ in range(10):
+    cleaned = [max(0.0, float(w)) for w in raw_weights]
+    total = math.fsum(cleaned)
+    weights = [w / total for w in cleaned] if total > 1e-18 else [1.0 / n] * n
+
+    for _ in range(20):
         excess = 0.0
-        uncapped_sum = 0.0
+        uncapped_positive_sum = 0.0
         capped = [False] * n
         for i, w in enumerate(weights):
-            if w > effective_cap + 1e-12:
-                excess += w - effective_cap
-                weights[i] = effective_cap
+            if w > max_single_weight + 1e-12:
+                excess += w - max_single_weight
+                weights[i] = max_single_weight
                 capped[i] = True
-            else:
-                uncapped_sum += w
-        if excess <= 1e-12 or uncapped_sum <= 1e-12:
+            elif w > 1e-12 and w < max_single_weight - 1e-12:
+                uncapped_positive_sum += w
+        if excess <= 1e-12:
+            break
+        if uncapped_positive_sum <= 1e-12:
+            # Remaining excess cannot be redistributed without violating the cap or
+            # inventing weight on explicitly zero-weighted legs -> leave as cash residual.
             break
         for i in range(n):
-            if not capped[i]:
-                weights[i] += excess * (weights[i] / uncapped_sum)
-    norm = math.fsum(weights)
-    return [w / norm for w in weights] if norm > 0 else [1.0 / n] * n
+            if not capped[i] and weights[i] > 1e-12 and weights[i] < max_single_weight - 1e-12:
+                weights[i] += excess * (weights[i] / uncapped_positive_sum)
+
+    # Final hard clamp guarantees no floating-point overshoot above max_single_weight.
+    weights = [min(max_single_weight, max(0.0, w)) for w in weights]
+    allocated = math.fsum(weights)
+    if allocated > 1.0 + 1e-9:
+        weights = [w / allocated for w in weights]
+        allocated = math.fsum(weights)
+    if not allow_cash_residual and allocated < 1.0 - 1e-6:
+        raise ValueError(
+            f"infeasible portfolio weight cap ({max_single_weight}): max allocatable={allocated:.6f}"
+        )
+    return weights
 
 
 def compute_allocation_weights(
@@ -235,7 +266,7 @@ def run_portfolio_backtest(
 
     drifted_weights = dict(current_weights)
     equity = float(initial_equity)
-    first_time = legs[0].candles[0].close_time
+    first_time = common_times[0]
     curve: list[EquityPoint] = [EquityPoint(time=first_time, equity=initial_equity)]
     port_returns: list[float] = []
     rebalance_turnover = 0.0
@@ -243,8 +274,12 @@ def run_portfolio_backtest(
     cost_rate = float(rebalance_cost_bps / BPS_DIVISOR)
 
     aligned_series: dict[str, list[float]] = {name: [] for name in names}
+    step_weight_history: list[dict[str, float]] = []
+    step_rebalance_cost_fracs: list[float] = []
 
     for step_idx, ts in enumerate(common_times):
+        prev_equity = equity
+        step_cost_frac = 0.0
         if (
             step_idx > 0
             and step_idx % rebalance_every_bars == 0
@@ -272,8 +307,12 @@ def run_portfolio_backtest(
             equity *= max(0.0, 1.0 - step_cost_frac)
             drifted_weights = dict(current_weights)
 
+        step_weight_history.append(dict(drifted_weights))
+        step_rebalance_cost_fracs.append(step_cost_frac)
+
         step_ret = 0.0
         post_vals: dict[str, float] = {}
+        cash_weight = max(0.0, 1.0 - math.fsum(drifted_weights.values()))
         for name in names:
             r_i = leg_return_by_time[name][ts]
             aligned_series[name].append(r_i)
@@ -281,12 +320,14 @@ def run_portfolio_backtest(
             step_ret += w_i * r_i
             post_vals[name] = w_i * (1.0 + r_i)
 
-        denom = math.fsum(post_vals.values())
+        denom = cash_weight + math.fsum(post_vals.values())
         if denom > 1e-12:
             drifted_weights = {name: post_vals[name] / denom for name in names}
 
         equity *= 1.0 + step_ret
-        port_returns.append(step_ret)
+        # Net-of-rebalance-cost return drives Sharpe, Sortino, ES, and Net Alpha (A08).
+        net_step_ret = (equity / prev_equity) - 1.0 if prev_equity > 1e-12 else 0.0
+        port_returns.append(net_step_ret)
         curve.append(EquityPoint(time=ts, equity=D(f"{max(equity, 1e-8):.8f}")))
 
     ppy = int(leg_results[names[0]].metrics.get("periods_per_year") or 365)
@@ -300,19 +341,23 @@ def run_portfolio_backtest(
     if benchmark_returns is not None:
         bench = [float(x) for x in benchmark_returns]
     else:
-        # Equal-buy-and-hold benchmark across leg underlying closes.
+        # Equal-buy-and-hold benchmark aligned strictly on common_times (A08).
+        close_ret_by_leg: dict[str, dict[dt.datetime, float]] = {}
+        for spec in legs:
+            cmap: dict[dt.datetime, float] = {}
+            for idx in range(1, len(spec.candles)):
+                prev_c = spec.candles[idx - 1].close
+                if prev_c > 0:
+                    cmap[spec.candles[idx].close_time] = float((spec.candles[idx].close / prev_c) - D("1"))
+            close_ret_by_leg[spec.name] = cmap
         bench = []
-        for idx in range(1, min(len(spec.candles) for spec in legs)):
-            step_b = statistics.fmean(
-                float((spec.candles[idx].close / spec.candles[idx - 1].close) - D("1"))
-                for spec in legs
-                if spec.candles[idx - 1].close > 0
-            )
-            bench.append(step_b)
-        bench = bench[-len(port_returns) :]
+        for ts in common_times:
+            vals = [close_ret_by_leg[spec.name][ts] for spec in legs if ts in close_ret_by_leg[spec.name]]
+            bench.append(statistics.fmean(vals) if vals else 0.0)
     ab = metrics.net_alpha(port_returns, bench, periods_per_year=ppy)
 
-    # Leave-one-out marginal contribution for every leg.
+    # Leave-one-out marginal contribution using actual bar-by-bar historical weights
+    # and actual rebalance costs (A08).
     marginal_by_leg: dict[str, dict[str, float | None]] = {}
     for name in names:
         cand_rets = aligned_series[name]
@@ -327,21 +372,56 @@ def run_portfolio_backtest(
             }
         else:
             other_names = [other for other in names if other != name]
-            other_w_sum = math.fsum(current_weights[other] for other in other_names)
-            rest_rets = [
-                math.fsum(
-                    (current_weights[other] / max(other_w_sum, 1e-9)) * aligned_series[other][t]
-                    for other in other_names
-                )
-                for t in range(len(common_times))
-            ]
-            w_cand = min(0.95, max(0.05, current_weights[name]))
-            marginal_by_leg[name] = metrics.marginal_contribution(
-                rest_rets,
-                cand_rets,
-                candidate_weight=w_cand,
-                periods_per_year=ppy,
+            rest_rets: list[float] = []
+            prev_rest_weights: dict[str, float] | None = None
+            for t in range(len(common_times)):
+                w_hist = step_weight_history[t]
+                raw_other = {o: w_hist[o] for o in other_names}
+                other_sum = math.fsum(raw_other.values())
+                if other_sum > 1e-12:
+                    # Rescale remaining legs up to total invested weight without exceeding cap.
+                    invested_target = min(1.0, math.fsum(w_hist.values()))
+                    scale = min(invested_target / other_sum, max_single_weight / max(raw_other.values()))
+                    rest_w = {o: raw_other[o] * scale for o in other_names}
+                else:
+                    rest_w = {o: 0.0 for o in other_names}
+                rest_cost = 0.0
+                if prev_rest_weights is not None and t > 0 and t % rebalance_every_bars == 0:
+                    rest_traded = math.fsum(abs(rest_w[o] - prev_rest_weights[o]) for o in other_names)
+                    rest_cost = rest_traded * cost_rate
+                gross_rest = math.fsum(rest_w[o] * aligned_series[o][t] for o in other_names)
+                net_rest = (1.0 - rest_cost) * (1.0 + gross_rest) - 1.0
+                rest_rets.append(net_rest)
+                prev_rest_weights = rest_w
+
+            rest_sr = metrics.sharpe(rest_rets, periods_per_year=ppy)
+            rest_es = metrics.expected_shortfall(rest_rets, alpha=0.05)
+            # Compute correlation between rest-of-portfolio and candidate leg
+            n_obs = len(rest_rets)
+            mean_r = math.fsum(rest_rets) / n_obs
+            mean_c = math.fsum(cand_rets) / n_obs
+            var_r = math.fsum((x - mean_r) ** 2 for x in rest_rets)
+            var_c = math.fsum((y - mean_c) ** 2 for y in cand_rets)
+            corr_rc = (
+                math.fsum((x - mean_r) * (y - mean_c) for x, y in zip(rest_rets, cand_rets, strict=True))
+                / math.sqrt(var_r * var_c)
+                if var_r > 1e-18 and var_c > 1e-18
+                else 0.0
             )
+            rest_total = 1.0
+            for r in rest_rets:
+                rest_total *= 1.0 + r
+            port_total = 1.0
+            for r in port_returns:
+                port_total *= 1.0 + r
+            marginal_by_leg[name] = {
+                "baseline_sharpe": round(rest_sr, 6) if rest_sr is not None else None,
+                "blended_sharpe": round(sr, 6) if sr is not None else None,
+                "sharpe_delta": round(sr - rest_sr, 6) if (sr is not None and rest_sr is not None) else None,
+                "return_delta": round((port_total - 1.0) - (rest_total - 1.0), 6),
+                "es_delta": round(es - rest_es, 6) if (es is not None and rest_es is not None) else None,
+                "correlation": round(max(-1.0, min(1.0, corr_rc)), 6),
+            }
 
     weighted_leg_cost = sum(
         float(leg_trading_cost[name]) * current_weights[name] for name in names
