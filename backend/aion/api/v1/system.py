@@ -316,16 +316,15 @@ async def get_observability(
 
 
 @router.get("/venues")
-async def get_venues(user: CurrentUser) -> dict[str, Any]:
-    """List multi-market venue adapters, capabilities, and market-isolation health (PHASE 08 — v2.21)."""
-    from aion.exchange.venue import DEFAULT_VENUE_ADAPTERS
+async def get_venues(db: DbSession, user: CurrentUser) -> dict[str, Any]:
+    """List multi-market venue adapters, capabilities, and shared market-isolation health (A05)."""
+    from aion.exchange.venue import DEFAULT_VENUE_ADAPTERS, load_all_venue_isolation_states
 
-    registry = _get_venue_registry()
-    health_by_id = {item["venue_id"]: item for item in registry.snapshot()}
+    states = await load_all_venue_isolation_states(db)
     venues: list[dict[str, Any]] = []
     for vid, adapter in sorted(DEFAULT_VENUE_ADAPTERS.items()):
         caps = adapter.capabilities
-        h = health_by_id.get(vid, {"isolated": False, "reason": None, "consecutive_errors": 0})
+        st = states.get(vid)
         venues.append({
             "venue_id": caps.venue_id,
             "market_kind": caps.market_kind.value,
@@ -335,9 +334,9 @@ async def get_venues(user: CurrentUser) -> dict[str, Any]:
             "supports_order_amendment": caps.supports_order_amendment,
             "maker_fee_bps": str(caps.maker_fee_bps),
             "taker_fee_bps": str(caps.taker_fee_bps),
-            "isolated": h["isolated"],
-            "isolation_reason": h["reason"],
-            "consecutive_errors": h["consecutive_errors"],
+            "isolated": bool(st.isolated) if st else False,
+            "isolation_reason": st.reason if st else None,
+            "consecutive_errors": int(st.consecutive_errors) if st else 0,
         })
     return {"venues": venues, "count": len(venues)}
 
@@ -345,15 +344,19 @@ async def get_venues(user: CurrentUser) -> dict[str, Any]:
 @router.post("/venues/isolate")
 async def set_venue_isolation(
     payload: VenueIsolationRequest,
+    db: DbSession,
     admin: AdminUser,
 ) -> dict[str, Any]:
-    """Isolate or restore a venue in the market risk-isolation registry (admin-only)."""
-    registry = _get_venue_registry()
-    if payload.isolate:
-        for _ in range(registry.error_threshold):
-            state = registry.record_venue_error(payload.venue_id, payload.reason)
-    else:
-        state = registry.record_venue_healthy(payload.venue_id)
+    """Isolate or restore a venue in shared persistent storage (admin-only, A05)."""
+    from aion.exchange.venue import set_shared_venue_isolation
+
+    state = await set_shared_venue_isolation(
+        db,
+        payload.venue_id,
+        isolated=payload.isolate,
+        reason=payload.reason,
+    )
+    await db.commit()
     return {
         "venue_id": state.venue_id,
         "isolated": state.isolated,
@@ -365,12 +368,13 @@ async def set_venue_isolation(
 @router.post("/venues/allocate-budgets")
 async def post_allocate_strategy_budgets(
     payload: BudgetAllocationIn,
+    db: DbSession,
     user: CurrentUser,
 ) -> dict[str, Any]:
-    """Compute non-overlapping multi-strategy exposure & daily-loss budget slices (PHASE 08 — v2.21)."""
+    """Atomically allocate and persist non-overlapping multi-strategy budgets (A06)."""
     from decimal import Decimal
 
-    from aion.exchange.venue import StrategyBudgetRequest, allocate_multi_strategy_budgets
+    from aion.exchange.venue import StrategyBudgetRequest, reserve_strategy_budgets
 
     reqs = [
         StrategyBudgetRequest(
@@ -383,11 +387,12 @@ async def post_allocate_strategy_budgets(
         )
         for item in payload.requests
     ]
-    return allocate_multi_strategy_budgets(
+    result = await reserve_strategy_budgets(
+        db,
         reqs,
         account_max_exposure_usd=Decimal(str(payload.account_max_exposure_usd)),
         account_daily_loss_limit_usd=Decimal(str(payload.account_daily_loss_limit_usd)),
-        venue_registry=_get_venue_registry(),
-        existing_reserved_exposure_usd=Decimal(str(payload.existing_reserved_exposure_usd)),
+        user_scope=str(user.id),
     )
-
+    await db.commit()
+    return result

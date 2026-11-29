@@ -57,6 +57,7 @@ class ReasonCode(StrEnum):
     STRESS_LOSS_EXCEEDED = "STRESS_LOSS_EXCEEDED"
     RISK_BUDGET_EXCEEDED = "RISK_BUDGET_EXCEEDED"
     LIQUIDATION_BUFFER_LOW = "LIQUIDATION_BUFFER_LOW"
+    VENUE_ISOLATED = "VENUE_ISOLATED"
     RISK_ENGINE_UNAVAILABLE = "RISK_ENGINE_UNAVAILABLE"
 
 
@@ -70,6 +71,7 @@ HARD_BLOCK_CODES = frozenset(
         ReasonCode.EMERGENCY_STOP,
         ReasonCode.STOP_NEW_TRADES,
         ReasonCode.RECONCILIATION_BLOCKING,
+        ReasonCode.VENUE_ISOLATED,
         ReasonCode.RISK_ENGINE_UNAVAILABLE,
     }
 )
@@ -183,6 +185,8 @@ class RiskContext:
     reconciliation_blocking: bool = False
     controls: ControlsView = field(default_factory=ControlsView)
     portfolio_risk: object | None = None
+    venue_id: str = "binance_usdm"
+    venue_isolated_reason: str | None = None
     now: dt.datetime | None = None
 
     @property
@@ -255,6 +259,8 @@ class RiskEngine:
                 codes.append(ReasonCode.STOP_NEW_TRADES)
             if ctx.controls.pause_ai:
                 codes.append(ReasonCode.AI_PAUSED)
+            if ctx.venue_isolated_reason:
+                codes.append(ReasonCode.VENUE_ISOLATED)
 
         # --- 4. symbol allowlist ------------------------------------------
         if ctx.allowed_symbols and intent.symbol not in ctx.allowed_symbols:
@@ -403,6 +409,8 @@ class RiskEngine:
             },
             "exchange_connected": ctx.exchange_connected,
             "reconciliation_blocking": ctx.reconciliation_blocking,
+            "venue_id": ctx.venue_id,
+            "venue_isolated_reason": ctx.venue_isolated_reason,
             "portfolio_risk": portfolio_snap,
         }
 
