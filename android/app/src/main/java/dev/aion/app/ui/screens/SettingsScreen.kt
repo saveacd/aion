@@ -38,6 +38,7 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.viewModelScope
 import dev.aion.app.AppContainer
+import dev.aion.app.BuildConfig
 import dev.aion.app.data.ApiResult
 import dev.aion.app.data.ExchangeSettingDto
 import dev.aion.app.data.ModelAssignmentDto
@@ -451,7 +452,7 @@ fun SettingsScreen(container: AppContainer, sessionVm: SessionViewModel) {
             Spacer(Modifier.height(10.dp))
             HorizontalDivider(color = AionColors.Border.copy(alpha = 0.6f))
             Spacer(Modifier.height(6.dp))
-            KeyValueRow("客户端版本", "0.1.0 (debug)", mono = false)
+            KeyValueRow("客户端版本", "${BuildConfig.VERSION_NAME} (${BuildConfig.BUILD_TYPE})", mono = false)
             KeyValueRow("数据目录", "EncryptedSharedPreferences/aion_session")
         }
 

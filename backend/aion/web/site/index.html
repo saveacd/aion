@@ -252,7 +252,7 @@ footer{border-top-color:rgba(230,170,91,.2)}
 
 <section id="factor-lab">
   <div class="container">
-    <div class="section-head reveal"><div class="kicker">AION v2.16</div><h3>自主发现因子，独立验证结果。</h3><p class="lead">AION 生成并验证受限的因子表达式。你可以在 Web 控制台或 Android 研究实验室提交任务、查看验证记录并复算归档。</p></div>
+    <div class="section-head reveal"><div class="kicker">AION v2.16.1.dev0 · 开发版</div><h3>自主发现因子，独立验证结果。</h3><p class="lead">AION 生成并验证受限的因子表达式。你可以在 Web 控制台或 Android 研究实验室提交任务、查看验证记录并复算归档。</p></div>
     <div class="engine-grid">
       <article class="glass engine reveal"><h4>因子发现</h4><p>使用有界表达式、符号回归和遗传搜索生成候选，并保存可复算的数据版本。</p></article>
       <article class="glass engine reveal"><h4>独立验证</h4><p>按资产、市场状态和时间分层验证。查看样本外 Rank IC、成本、流动性容量和组合增量。</p></article>
@@ -362,7 +362,7 @@ const observer=new IntersectionObserver(entries=>entries.forEach(entry=>{if(entr
 document.querySelectorAll('.reveal').forEach(el=>observer.observe(el));
 fetch('/downloads/aion-debug.apk',{method:'HEAD'}).then(r=>{
   const n=Number(r.headers.get('content-length')||0);
-  if(r.ok&&n>0){document.getElementById('apkDownload').hidden=false;document.getElementById('downloadStatus').textContent='AION Android v2.16 调试版 · '+(n/1048576).toFixed(1)+' MB';}
+  if(r.ok&&n>0){document.getElementById('apkDownload').hidden=false;document.getElementById('downloadStatus').textContent='AION Android 调试版 · '+(n/1048576).toFixed(1)+' MB';}
 }).catch(()=>{});
 </script>
 </body>

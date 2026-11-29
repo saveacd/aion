@@ -4,13 +4,13 @@
 
 # AION｜加密合约量化研究与交易系统
 
-**当前版本 v2.16.0 · 自主因子发现**
+**当前版本 v2.16.1.dev0 · 执行补强开发版**
 
 AION（Autonomous Intelligence & Optimization Network）将多智能体市场分析、量化因子验证和独立风控接入交易工作流。项目包含 FastAPI 后端、Web 控制台、原生 Kotlin/Jetpack Compose Android 客户端和 Docker Compose 部署配置。
 
 [AION 官网源码](backend/aion/web/site/) · [Android 客户端文档](android/README.md)
 
-本分支在 v2.16.0 基线上推进 3.0。[查看开发进度与验收记录](docs/3.0-progress.md)
+本开发版基于 v2.16.0，已完成 v2.14-A 执行补强的本地验证。真实 Binance Testnet 演练待验收，v2.17 策略进化待实现。 [查看开发进度与验收记录](docs/3.0-progress.md)
 
 ![Python](https://img.shields.io/badge/Python-3.12-3776AB?logo=python&logoColor=white)
 ![FastAPI](https://img.shields.io/badge/FastAPI-0.165-009688?logo=fastapi&logoColor=white)
@@ -48,7 +48,7 @@ AION（Autonomous Intelligence & Optimization Network）将多智能体市场分
 
 ### 安装、验证与回滚
 
-1. 按部署章节准备 PostgreSQL、Redis 和服务端签名密钥。升级前备份数据库。运行 `alembic upgrade head`，确认迁移头为 `f216c17a203b`。
+1. 按部署章节准备 PostgreSQL、Redis 和服务端签名密钥。升级前备份数据库。运行 `alembic upgrade head`，确认迁移头为 `bd214e849e35`。
 2. 以 PAPER 模式启动，访问 `/readyz` 检查依赖，启用行情采集与研究 worker。新部署需先补齐主资产和复验资产的数据。候选发现和验收可独立运行，无需模型密钥。
 3. 在 Web 控制台「研究实验室」提交任务，查看独立验证后可点「复算本次发现」。归档接口为 `GET /api/v1/factors/research/tasks/{id}`，复算接口为 `POST /api/v1/factors/research/tasks/{id}/replay`。
 4. 代码回滚优先保留新表和审计数据。若降级到 v2.12 的迁移头 `ab73c8d2e410`，会移除持续授权字段、DSL 因子的运行字段以及新增行情表。请先备份并在隔离库验证回滚。
@@ -304,7 +304,7 @@ alembic heads
 - PAPER 模拟会话与模拟交易记录；
 - 策略审批记录。
 
-当前迁移链的最新 revision 为 `f216c17a203b`。不要在未备份、未验证的生产数据库上随意执行 downgrade。
+当前迁移链的最新 revision 为 `bd214e849e35`。不要在未备份、未验证的生产数据库上随意执行 downgrade。
 
 ### 主要 API 路径
 
