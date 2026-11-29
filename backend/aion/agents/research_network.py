@@ -541,7 +541,19 @@ def run_blind_arena_cycle(
                 replicated = True
                 break
 
-        passed_oos = bool(oos_metrics.get("passed")) and (replicated or not peer_datasets)
+        primary_passed = bool(oos_metrics.get("passed"))
+        has_peers = bool(peer_datasets)
+        if primary_passed and has_peers and replicated:
+            passed_oos = True
+            sub_status = "VALIDATED"
+        elif primary_passed and not has_peers:
+            # Never mark VALIDATED without same-window peer replication evidence (A15).
+            passed_oos = False
+            sub_status = "AWAITING_REPLICATION"
+        else:
+            passed_oos = False
+            sub_status = "REJECTED_BY_REFEREE"
+
         rank_ic = float(oos_metrics.get("rank_ic") or 0.0)
         net_ret = float(oos_metrics.get("net_return_per_interval") or 0.0)
 
@@ -552,19 +564,23 @@ def run_blind_arena_cycle(
                 max(lab_stats[sub.lab_id]["best_oos_rank_ic"], abs(rank_ic)), 6
             )
 
-        if oos_metrics.get("status") == "SCORED" and not oos_metrics.get("passed"):
+        if oos_metrics.get("status") == "SCORED" and not primary_passed:
             newly_failed_fingerprints.append(dedup["ast_fingerprint"])
 
-        qd_res = qd.try_insert(
-            expression=parsed.encode(),
-            economic_mechanism=mech,
-            primary_regime=dominant_regime,
-            horizon_bars=horizon_bars,
-            quality_score=abs(rank_ic),
-            novelty_score=dedup["novelty_score"],
-            rank_ic=rank_ic,
-            net_return=net_ret,
-            metadata={"lab_id": sub.lab_id, "seal": sub.submission_seal, "replicated": replicated},
+        qd_res = (
+            qd.try_insert(
+                expression=parsed.encode(),
+                economic_mechanism=mech,
+                primary_regime=dominant_regime,
+                horizon_bars=horizon_bars,
+                quality_score=abs(rank_ic),
+                novelty_score=dedup["novelty_score"],
+                rank_ic=rank_ic,
+                net_return=net_ret,
+                metadata={"lab_id": sub.lab_id, "seal": sub.submission_seal, "replicated": replicated},
+            )
+            if passed_oos
+            else {"admitted": False, "reason": sub_status}
         )
         evaluated.append({
             "seal": sub.submission_seal,
@@ -577,9 +593,10 @@ def run_blind_arena_cycle(
             "novelty_score": dedup["novelty_score"],
             "oos_validation": oos_metrics,
             "independent_reproduction": replicated,
+            "peer_datasets_checked": len(peer_datasets or {}),
             "passed": passed_oos,
             "qd_admission": qd_res,
-            "status": "VALIDATED" if passed_oos else "REJECTED_BY_REFEREE",
+            "status": sub_status,
         })
 
     return {

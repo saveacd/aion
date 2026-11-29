@@ -129,8 +129,14 @@ def _routes(
     light: str | None = None,
     heavy: str | None = None,
     role_models: dict[str, str] | None = None,
+    *,
+    available_providers: tuple[str, ...] | None = None,
 ) -> dict[str, Route]:
-    """Allow per-deployment and per-agent model overrides without code changes."""
+    """Allow per-deployment and per-agent model overrides with dynamic adversarial
+    cross-provider isolation when >=2 providers are configured (A15).
+    """
+    from aion.gateway.router import DEFAULT_PROVIDER_TIERS
+
     light = (light or os.environ.get("AION_MODEL_LIGHT", "")).strip()
     heavy = (heavy or os.environ.get("AION_MODEL_HEAVY", "")).strip()
     overrides = {
@@ -138,9 +144,21 @@ def _routes(
         for role, model in (role_models or {}).items()
         if role in DEFAULT_ROUTES and isinstance(model, str) and model.strip()
     }
+    providers_tuple = available_providers or (default_provider,)
     routes: dict[str, Route] = {}
     for role, route in DEFAULT_ROUTES.items():
-        model = overrides.get(role, heavy if role in ("chief_decision", "strategy_research") else light)
+        if role in overrides:
+            routes[role] = Route(default_provider, overrides[role])
+            continue
+        if role == "adversarial_review" and len(providers_tuple) >= 2:
+            # Cross-provider adversarial isolation via DynamicModelRouter tiers (A15).
+            alt_providers = [p for p in providers_tuple if p != default_provider]
+            if alt_providers:
+                alt_p = alt_providers[0]
+                tier_cat = DEFAULT_PROVIDER_TIERS.get(alt_p)
+                routes[role] = tier_cat.balanced if tier_cat is not None else Route(alt_p, light or route.model)
+                continue
+        model = heavy if role in ("chief_decision", "strategy_research") else light
         routes[role] = Route(default_provider, model) if model else Route(default_provider, route.model)
     # The learning loop uses the light route; it is not part of DEFAULT_ROUTES.
     routes["learning"] = routes["market_regime"]
@@ -231,6 +249,7 @@ def build_gateway(
             light,
             heavy,
             provider_config.role_models if provider_config else None,
+            available_providers=tuple(providers.keys()),
         ),
     )
 

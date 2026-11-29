@@ -409,12 +409,22 @@ async def run_research_arena(
 
     sym = payload.symbol.upper()
     now = dt.datetime.now(dt.UTC)
+    from aion.core.config import get_settings
+    from aion.services.market_research import research_symbols
+
     dataset = await freeze_research_dataset(db, sym, payload.interval, now)
+    peer_datasets: dict[str, dict[str, Any]] = {}
+    cohort = [s for s in research_symbols(get_settings()) if s != sym][:2]
+    for peer_sym in cohort:
+        peer_ds = await freeze_research_dataset(db, peer_sym, payload.interval, now)
+        if peer_ds.get("quality", {}).get("eligible"):
+            peer_datasets[peer_sym] = peer_ds
     failed = await list_failed_fingerprints(db, user_id=user.id, symbol=sym)
     report = await asyncio.to_thread(
         run_blind_arena_cycle,
         dataset,
         horizon_bars=payload.horizon_bars,
+        peer_datasets=peer_datasets or None,
         failed_fingerprints=failed,
     )
     if report.get("status") == "COMPLETED":
