@@ -243,6 +243,7 @@ async def build_context(
     settings: Settings | None = None,
     user_id: uuid.UUID | None = None,
     spread_bps: Decimal | None = None,
+    venue_id: str = "binance_usdm",
 ) -> tuple[RiskContext, RiskLimits]:
     settings = settings or get_settings()
 
@@ -323,6 +324,8 @@ async def build_context(
             emergency_stop=bool(control.emergency_stop) if control else False,
             emergency_reason=control.emergency_reason if control else None,
         ),
+        venue_id=venue_id,
+        venue_isolated_reason=await _venue_isolation_reason(db, venue_id),
         now=now,
     )
     return ctx, limits
@@ -473,39 +476,79 @@ async def build_portfolio_risk_report(
     return report
 
 
-async def evaluate_intent(db: AsyncSession, intent: TradeIntent) -> RiskDecision:
-    """Evaluate one persisted intent and store the decision. Returns the row."""
+async def _venue_isolation_reason(db: AsyncSession, venue_id: str) -> str | None:
+    """Read shared DB-backed venue isolation state (A05). Fails closed on error."""
+    from aion.exchange.venue import can_open_new_risk_shared
+
+    try:
+        ok, reason = await can_open_new_risk_shared(db, venue_id)
+        return None if ok else (reason or "VENUE_ISOLATED")
+    except Exception:  # noqa: BLE001 - fail closed when isolation state unreadable
+        return "VENUE_ISOLATION_UNAVAILABLE"
+
+
+async def _attach_portfolio_risk(
+    db: AsyncSession,
+    ctx: RiskContext,
+    *,
+    intent_type: str,
+    symbol: str,
+    position_side: str,
+    mode: str,
+    user_id: uuid.UUID | None,
+    strategy_id: uuid.UUID | None,
+    eff_notional: Decimal,
+) -> None:
+    """Attach portfolio-level risk snapshot for ALL risk-increasing intents
+    (including empty-book first entries and limit order amendments, A01).
+    EXIT / REDUCE intents bypass portfolio risk so risk reduction stays available.
+    """
     from aion.risk.portfolio import PortfolioRiskSnapshot, SignedExposure
 
+    if intent_type in ("EXIT", "REDUCE") or eff_notional <= 0:
+        return
+    try:
+        intel = await build_portfolio_risk_report(
+            db,
+            mode=mode,
+            user_id=user_id,
+            proposed_intent=SignedExposure(
+                symbol=symbol,
+                position_side=position_side,
+                notional_usd=eff_notional,
+                strategy_id=str(strategy_id) if strategy_id else None,
+            ),
+        )
+        ctx.portfolio_risk = intel["snapshot"]
+    except Exception:  # noqa: BLE001 - fail closed when portfolio service errors
+        ctx.portfolio_risk = PortfolioRiskSnapshot(service_healthy=False)
+
+
+async def evaluate_intent(db: AsyncSession, intent: TradeIntent) -> RiskDecision:
+    """Evaluate one persisted intent and store the decision. Returns the row."""
     started = time.perf_counter()
     ctx, _limits = await build_context(
         db, symbol=intent.symbol, mode=intent.mode, user_id=intent.user_id
     )
     market = await _market_snapshot(db, intent.symbol)
     reference = D(market.last_price) if market is not None else None
-    if intent.intent_type not in ("EXIT", "REDUCE") and ctx.open_positions and ctx.equity_usd > 0:
-        try:
-            ref_p = D(intent.entry_price) if intent.entry_price is not None else reference
-            eff_notional = (
-                D(intent.notional_usd)
-                if intent.notional_usd is not None
-                else (D(intent.quantity) * ref_p if intent.quantity is not None and ref_p is not None else D("0"))
-            )
-            if eff_notional > 0:
-                intel = await build_portfolio_risk_report(
-                    db,
-                    mode=intent.mode,
-                    user_id=intent.user_id,
-                    proposed_intent=SignedExposure(
-                        symbol=intent.symbol,
-                        position_side=intent.position_side,
-                        notional_usd=eff_notional,
-                        strategy_id=str(intent.strategy_id) if intent.strategy_id else None,
-                    ),
-                )
-                ctx.portfolio_risk = intel["snapshot"]
-        except Exception:  # noqa: BLE001 - fail closed when portfolio service errors
-            ctx.portfolio_risk = PortfolioRiskSnapshot(service_healthy=False)
+    ref_p = D(intent.entry_price) if intent.entry_price is not None else reference
+    eff_notional = (
+        D(intent.notional_usd)
+        if intent.notional_usd is not None
+        else (D(intent.quantity) * ref_p if intent.quantity is not None and ref_p is not None else D("0"))
+    )
+    await _attach_portfolio_risk(
+        db,
+        ctx,
+        intent_type=intent.intent_type,
+        symbol=intent.symbol,
+        position_side=intent.position_side,
+        mode=intent.mode,
+        user_id=intent.user_id,
+        strategy_id=intent.strategy_id,
+        eff_notional=eff_notional,
+    )
     return await _persist_intent_decision(db, intent, ctx, reference, started)
 
 
@@ -594,12 +637,42 @@ async def evaluate_amendment(
     ctx, _ = await build_context(
         db, settings=settings, symbol=original.symbol, mode=original.mode, user_id=original.user_id,
     )
+    eff_notional = price * remaining
+    await _attach_portfolio_risk(
+        db,
+        ctx,
+        intent_type=original.intent_type,
+        symbol=original.symbol,
+        position_side=original.position_side,
+        mode=original.mode,
+        user_id=original.user_id,
+        strategy_id=original.strategy_id,
+        eff_notional=eff_notional,
+    )
     proposed = replace(
         _intent_view(original, price),
-        quantity=remaining, reference_price=price, notional_usd=price * remaining,
+        quantity=remaining, reference_price=price, notional_usd=eff_notional,
         expires_at=utcnow() + dt.timedelta(seconds=30),
     )
-    return _ENGINE.evaluate(proposed, ctx)
+    outcome = _ENGINE.evaluate(proposed, ctx)
+    if not outcome.approved:
+        db.add(
+            RiskEvent(
+                severity="WARN" if not outcome.is_hard_block else "CRITICAL",
+                code="AMENDMENT_REJECTED",
+                message="Order amendment rejected by risk engine.",
+                symbol=original.symbol,
+                context={
+                    "intent_id": str(original.id),
+                    "price": str(price),
+                    "remaining": str(remaining),
+                    "reason_codes": [str(c) for c in outcome.blocking_codes],
+                },
+                user_id=original.user_id,
+            )
+        )
+        await db.flush()
+    return outcome
 
 
 async def snapshot_status(
