@@ -9,7 +9,7 @@ import json
 import math
 import statistics
 import uuid
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from decimal import Decimal, InvalidOperation
 from typing import Any
 
@@ -371,74 +371,154 @@ async def enforce_strategy_decay_governance(
     }
 
 
+def _strategy_matches_symbol(strategy: Any, active_ver: Any | None, symbol: str | None) -> bool:
+    """Verify whether an incumbent Strategy covers the requested symbol (A10)."""
+    if not symbol:
+        return True
+    sym_up = symbol.upper()
+    strat_symbols = getattr(strategy, "symbols", None) or ()
+    if isinstance(strat_symbols, (list, tuple, set)) and strat_symbols:
+        return sym_up in {str(s).upper() for s in strat_symbols}
+    for container in (
+        getattr(active_ver, "risk_assumptions", None) if active_ver is not None else None,
+        getattr(active_ver, "parameters", None) if active_ver is not None else None,
+    ):
+        if isinstance(container, Mapping):
+            raw_sym = container.get("symbol")
+            if raw_sym:
+                return str(raw_sym).upper() == sym_up
+            raw_syms = container.get("symbols")
+            if isinstance(raw_syms, (list, tuple, set)) and raw_syms:
+                return sym_up in {str(s).upper() for s in raw_syms}
+    return False
+
+
+def _align_baseline_and_challenger(
+    baseline_maps: Sequence[Mapping[str, float]],
+    challenger_map: Mapping[str, float],
+) -> tuple[list[float], list[float], bool]:
+    """Intersect UTC timestamps between independent baseline streams and a challenger (A10)."""
+    if not baseline_maps or not challenger_map:
+        return [], [], False
+    common = sorted(
+        set(challenger_map.keys()).intersection(*(set(m.keys()) for m in baseline_maps))
+    )
+    if len(common) < 5:
+        return [], [], False
+    base_series = [
+        sum(float(m[ts]) for m in baseline_maps) / len(baseline_maps)
+        for ts in common
+    ]
+    cand_series = [float(challenger_map[ts]) for ts in common]
+    return base_series, cand_series, True
+
+
 async def run_champion_challenger_arena(
     db: AsyncSession,
     *,
     user_id: uuid.UUID,
     symbol: str | None = None,
 ) -> dict[str, Any]:
-    """Compare incumbent active strategy against evaluated StrategyCandidates."""
+    """Compare same-symbol incumbent active strategy against evaluated StrategyCandidates (A10)."""
     from aion.models.research import StrategyCandidate
     from aion.models.trading import Strategy, StrategyVersion
 
+    sym_up = symbol.upper() if symbol else None
     stmt = select(StrategyCandidate).where(StrategyCandidate.user_id == user_id)
     candidates = (await db.execute(stmt.order_by(StrategyCandidate.created_at.desc()).limit(100))).scalars().all()
-    if symbol:
-        sym_up = symbol.upper()
+    if sym_up:
         candidates = [
-            c for c in candidates if str((c.specification or {}).get("symbol", "")).upper() in {"", sym_up}
+            c for c in candidates if str((c.specification or {}).get("symbol", "")).upper() == sym_up
         ]
 
-    active_strategy = await db.scalar(
-        select(Strategy)
-        .where(Strategy.user_id == user_id, Strategy.state == "ACTIVE")
-        .order_by(Strategy.updated_at.desc())
-        .limit(1)
-    )
-    champion_info: dict[str, Any] | None = None
-    if active_strategy is not None:
-        active_ver = (
-            await db.get(StrategyVersion, active_strategy.active_version_id)
-            if active_strategy.active_version_id
-            else None
+    active_strategies = (
+        await db.execute(
+            select(Strategy)
+            .where(Strategy.user_id == user_id, Strategy.state == "ACTIVE")
+            .order_by(Strategy.updated_at.desc())
+            .limit(20)
         )
-        champ_score = float(((active_ver.risk_assumptions if active_ver else {}) or {}).get("score", 0.15))
+    ).scalars().all()
+
+    champion_info: dict[str, Any] | None = None
+    champion_return_map: dict[str, float] | None = None
+    for strat in active_strategies:
+        ver = await db.get(StrategyVersion, strat.active_version_id) if strat.active_version_id else None
+        if not _strategy_matches_symbol(strat, ver, sym_up):
+            continue
+        ledger = await collect_strategy_ledger_metrics(db, strategy_id=strat.id, user_id=user_id)
+        decay_status = detect_strategy_decay(ledger) if ledger else {"decayed": False, "triggers": []}
+        champ_score = float(((ver.risk_assumptions if ver else {}) or {}).get("score", 0.15))
         champion_info = {
-            "strategy_id": str(active_strategy.id),
-            "name": active_strategy.name,
+            "strategy_id": str(strat.id),
+            "name": strat.name,
+            "symbol": sym_up,
             "score": champ_score,
-            "healthy": True,
+            "healthy": not bool(decay_status.get("decayed")),
+            "decay_triggers": decay_status.get("triggers", []),
         }
+        raw_champ_map = ((ver.risk_assumptions if ver else {}) or {}).get("oos_bar_returns_by_time")
+        if isinstance(raw_champ_map, Mapping) and raw_champ_map:
+            champion_return_map = {str(k): float(v) for k, v in raw_champ_map.items()}
+        break
+
+    # Independent baseline excludes challengers being evaluated (use approved/active baseline only).
+    baseline_maps_by_id: dict[str, dict[str, float]] = {}
+    if champion_return_map:
+        baseline_maps_by_id["__champion__"] = champion_return_map
 
     challenger_dicts: list[dict[str, Any]] = []
-    baseline_streams: list[list[float]] = []
+    timestamp_aligned_any = False
     for cand in candidates:
         ev = dict(cand.evaluation or {})
         bt = dict(ev.get("backtest") or {})
         gate = dict(bt.get("evaluation") or {})
+        oos_by_time_raw = bt.get("oos_bar_returns_by_time")
+        oos_by_time = (
+            {str(k): float(v) for k, v in oos_by_time_raw.items() if v is not None}
+            if isinstance(oos_by_time_raw, Mapping)
+            else {}
+        )
         oos_rets = [float(x) for x in (bt.get("oos_bar_returns") or ()) if x is not None]
-        if cand.status in {"PAPER", "APPROVED", "ACTIVE"} and len(oos_rets) >= 5:
-            baseline_streams.append(oos_rets)
+        cand_id = str(cand.id)
+        if cand.status in {"APPROVED", "ACTIVE"} and len(oos_by_time) >= 5:
+            baseline_maps_by_id[cand_id] = oos_by_time
+            # Active/approved incumbent baseline members are not mixed into challengers.
+            continue
         challenger_dicts.append({
-            "candidate_id": str(cand.id),
+            "candidate_id": cand_id,
             "name": cand.name,
             "evaluation": gate,
             "overfitting": bt.get("overfitting") or gate.get("overfitting") or {},
             "marginal_contribution": bt.get("marginal_contribution") or gate.get("marginal_contribution") or {},
             "oos_bar_returns": oos_rets,
+            "_oos_by_time": oos_by_time,
         })
 
-    portfolio_returns: list[float] | None = None
-    if baseline_streams:
-        min_len = min(len(s) for s in baseline_streams)
-        if min_len >= 5:
-            portfolio_returns = [
-                sum(s[i] for s in baseline_streams) / len(baseline_streams)
-                for i in range(min_len)
-            ]
+    # Compute time-aligned marginal contribution against independent baseline for each challenger.
+    from aion.quant import metrics as quant_metrics
 
-    return evaluate_champion_challenger(
+    for item in challenger_dicts:
+        cand_map = item.pop("_oos_by_time", {})
+        other_baselines = [m for k, m in baseline_maps_by_id.items() if k != item["candidate_id"]]
+        if other_baselines and cand_map:
+            base_s, cand_s, ok = _align_baseline_and_challenger(other_baselines, cand_map)
+            if ok:
+                timestamp_aligned_any = True
+                item["marginal_contribution"] = quant_metrics.marginal_contribution(
+                    base_s,
+                    cand_s,
+                    candidate_weight=0.20,
+                    periods_per_year=365,
+                )
+                item["oos_bar_returns"] = cand_s
+
+    result = evaluate_champion_challenger(
         champion_info,
         challenger_dicts,
-        portfolio_returns=portfolio_returns,
+        portfolio_returns=None,
     )
+    result["champion"] = champion_info
+    result["symbol"] = sym_up
+    result["timestamp_aligned"] = timestamp_aligned_any
+    return result

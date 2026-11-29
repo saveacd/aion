@@ -27,7 +27,7 @@ async def _log(db: AsyncSession, task: FactorResearchTask, event: str, message: 
 async def process_one(session_factory: async_sessionmaker, settings) -> bool:
     """Claim and process at most one queued task. Returns whether work was found."""
     from aion.quant.datasets import restore_candles
-    from aion.quant.factor_discovery import discover
+    from aion.quant.factor_discovery import discover, discover_extended
     from aion.services.agent_service import (
         build_gateway,
         resolve_provider_config,
@@ -76,10 +76,25 @@ async def process_one(session_factory: async_sessionmaker, settings) -> bool:
     try:
         if dataset is None:
             raise RuntimeError("research task did not capture a dataset")
-        discovery = await asyncio.to_thread(discover, dataset, horizon)
+        has_micro = any(
+            any(k in bar for k in ("orderbook_imbalance", "taker_flow_imbalance", "long_short_ratio", "liquidation_imbalance"))
+            for bar in dataset.get("bars", ())
+        )
+        if has_micro:
+            discovery = await asyncio.to_thread(discover_extended, dataset, horizon)
+            extended_discovery = discovery
+        else:
+            # Preserve exact v2.16 pure-OHLCV replay determinism while also running extended DSL search (A13).
+            discovery = await asyncio.to_thread(discover, dataset, horizon)
+            extended_discovery = await asyncio.to_thread(discover_extended, dataset, horizon)
         peers = peers or {}
-        report = {"dataset": dataset, "peer_datasets": peers, "discovery": discovery,
-                  "candles_used": len(dataset["bars"])}
+        report = {
+            "dataset": dataset,
+            "peer_datasets": peers,
+            "discovery": discovery,
+            "extended_discovery": extended_discovery,
+            "candles_used": len(dataset["bars"]),
+        }
         async with session_factory() as db:
             task_row = await db.get(FactorResearchTask, task_id, with_for_update=True)
             if task_row is not None:
@@ -156,21 +171,97 @@ async def process_one(session_factory: async_sessionmaker, settings) -> bool:
                     and candles[-1].close_time - settlements[-1][0] <= max_gap
                     and all(b[0] - a[0] <= max_gap for a, b in zip(settlements, settlements[1:], strict=False))
                 )
+                from aion.quant.backtest import BacktestConfig
+                from aion.quant.portfolio_backtest import PortfolioLegSpec, run_portfolio_backtest
+                from aion.quant.strategy_research import (
+                    _FactorConsensusStrategy,
+                    build_frozen_signal_series,
+                    search_constrained_strategy_candidates,
+                )
+
                 strategy_items = evolution.get("candidate_strategies", [])
                 active_factors = [f for f in factors if f.status == "ACTIVE"]
                 if candles and strategy_items:
-                    # Each CPU backtest runs independently and cannot place orders.
-                    evaluated = await asyncio.gather(*(asyncio.to_thread(
-                        evaluate_factor_strategy, active_factors, candles,
+                    # Run constrained parameter search (with CSCV PBO, DSR, BH FDR & in-fold Purged CV) (A07).
+                    constrained = await asyncio.to_thread(
+                        search_constrained_strategy_candidates,
+                        active_factors,
+                        candles,
                         funding_rate_by_index=funding_by_index,
                         funding_history_complete=funding_complete,
-                        strategy_kind=item.get("strategy_kind", "trend_confirmation"),
-                        weighting_mode=item.get("weighting_mode", "equal"),
-                    ) for item in strategy_items))
-                    strategy_evaluations = {
-                        item.get("strategy_kind", "trend_confirmation"): result
-                        for item, result in zip(strategy_items, evaluated, strict=True)
+                    )
+                    report["constrained_search"] = {
+                        "status": constrained.get("status"),
+                        "trial_count": constrained.get("trial_count", 0),
+                        "pbo_cscv": constrained.get("pbo_cscv"),
+                        "multiple_testing": constrained.get("multiple_testing"),
                     }
+                    by_kind: dict[str, dict] = {}
+                    for cand_res in constrained.get("candidates", []):
+                        kind_key = str((cand_res.get("assumptions") or {}).get("strategy_kind", ""))
+                        if kind_key and kind_key not in by_kind:
+                            by_kind[kind_key] = cand_res
+                    strategy_evaluations = {}
+                    for item in strategy_items:
+                        kind_key = item.get("strategy_kind", "trend_confirmation")
+                        if kind_key in by_kind:
+                            strategy_evaluations[kind_key] = by_kind[kind_key]
+                        else:
+                            strategy_evaluations[kind_key] = await asyncio.to_thread(
+                                evaluate_factor_strategy,
+                                active_factors,
+                                candles,
+                                funding_rate_by_index=funding_by_index,
+                                funding_history_complete=funding_complete,
+                                strategy_kind=kind_key,
+                                weighting_mode=item.get("weighting_mode", "equal"),
+                                pbo_report=constrained.get("pbo_cscv"),
+                                enforce_overfitting_gate=True,
+                            )
+                    # Build multi-strategy portfolio backtest to produce real marginal contribution evidence (A07).
+                    completed_kinds = [
+                        (kind_key, val)
+                        for kind_key, val in strategy_evaluations.items()
+                        if val.get("status") == "COMPLETED"
+                    ]
+                    if len(completed_kinds) >= 2:
+                        legs = []
+                        for kind_key, val in completed_kinds:
+                            assump = val.get("assumptions") or {}
+                            combo = val.get("factor_combination") or {}
+                            sig_map = build_frozen_signal_series(
+                                active_factors,
+                                candles,
+                                factor_weights=combo.get("weights") or None,
+                            )
+                            legs.append(
+                                PortfolioLegSpec(
+                                    name=kind_key,
+                                    symbol=symbol,
+                                    candles=candles,
+                                    strategy=_FactorConsensusStrategy(
+                                        sig_map,
+                                        kind=kind_key,
+                                        threshold=float(assump.get("signal_threshold", 0.2)),
+                                        direction_mode=str(assump.get("direction_mode", "BOTH")),
+                                    ),
+                                    config=BacktestConfig(
+                                        funding_rate_by_index=funding_by_index,
+                                        stop_loss_pct=Decimal(str(assump.get("stop_loss_pct", "2.0"))),
+                                        take_profit_pct=Decimal(str(assump.get("take_profit_pct", "3.5"))),
+                                    ),
+                                )
+                            )
+                        port_res = await asyncio.to_thread(run_portfolio_backtest, legs)
+                        if port_res.error is None:
+                            report["portfolio_backtest"] = {
+                                "weights": port_res.weights,
+                                "metrics": port_res.metrics,
+                                "marginal_contributions": port_res.marginal_contributions,
+                            }
+                            for kind_key, val in completed_kinds:
+                                if kind_key in port_res.marginal_contributions:
+                                    val["marginal_contribution"] = port_res.marginal_contributions[kind_key]
                 else:
                     strategy_evaluations = {
                         item.get("strategy_kind", "trend_confirmation"): {
@@ -237,7 +328,8 @@ async def process_one(session_factory: async_sessionmaker, settings) -> bool:
                     await db.flush()
                     # Passing candidates enter isolated PAPER observation only.
                     # This never creates or modifies exchange orders.
-                    passed = bool((strategy_evaluation.get("evaluation") or {}).get("passed"))
+                    overfit_passed = bool((strategy_evaluation.get("overfitting") or {}).get("passed"))
+                    passed = bool((strategy_evaluation.get("evaluation") or {}).get("passed")) and overfit_passed
                     if passed:
                         from aion.models.research import PaperStrategySession
                         existing_session = await db.scalar(select(PaperStrategySession.id).where(
