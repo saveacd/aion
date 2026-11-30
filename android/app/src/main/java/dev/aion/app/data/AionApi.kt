@@ -203,6 +203,48 @@ interface AionApi {
 
     @GET("api/v1/factors/library/{factor_id}/validations")
     suspend fun factorValidations(@Path("factor_id") factorId: String): List<JsonElement>
+
+    @GET("api/v1/market/quality/{symbol}")
+    suspend fun marketQuality(@Path("symbol") symbol: String): JsonObject
+
+    @GET("api/v1/factors/qd-archive")
+    suspend fun qdArchive(@Query("symbol") symbol: String? = null): JsonObject
+
+    @GET("api/v1/agents/research-network")
+    suspend fun researchNetwork(): JsonObject
+
+    @GET("api/v1/agents/lineage")
+    suspend fun researchLineage(
+        @Query("symbol") symbol: String? = null,
+        @Query("limit") limit: Int = 100,
+    ): JsonObject
+
+    @GET("api/v1/research-lab/arena")
+    suspend fun researchArena(@Query("symbol") symbol: String? = null): JsonObject
+
+    @GET("api/v1/risk/portfolio")
+    suspend fun portfolioRisk(): JsonObject
+
+    @POST("api/v1/risk/stress-test")
+    suspend fun portfolioStressTest(@Body body: JsonObject): JsonObject
+
+    @GET("api/v1/system/observability")
+    suspend fun systemObservability(): JsonObject
+
+    @GET("api/v1/system/venues")
+    suspend fun systemVenues(): JsonObject
+
+    @GET("api/v1/system/autonomous-loop")
+    suspend fun autonomousLoopStatus(
+        @Query("symbol") symbol: String = "BTCUSDT",
+        @Query("interval") interval: String = "15m",
+    ): JsonObject
+
+    @POST("api/v1/system/autonomous-loop/tick")
+    suspend fun triggerAutonomousLoopTick(@Body body: JsonObject): JsonObject
+
+    @POST("api/v1/learning/attribution")
+    suspend fun triggerTradeAttribution(@Body body: JsonObject): JsonObject
 }
 
 /** Used when the PUT body needs flexible, partially-specified fields. */

@@ -195,6 +195,41 @@ class AionRepository(
             is ApiResult.Failure -> result
         }
 
+    // -- v2.15-v3.0 research observatory, portfolio risk, observability & closed loop --
+
+    suspend fun marketQuality(symbol: String): ApiResult<JsonObject> =
+        safe { api.api().marketQuality(symbol) }
+
+    suspend fun qdArchive(symbol: String? = null): ApiResult<JsonObject> =
+        safe { api.api().qdArchive(symbol) }
+
+    suspend fun researchNetwork(): ApiResult<JsonObject> =
+        safe { api.api().researchNetwork() }
+
+    suspend fun researchLineage(symbol: String? = null, limit: Int = 100): ApiResult<JsonObject> =
+        safe { api.api().researchLineage(symbol, limit) }
+
+    suspend fun researchArena(symbol: String? = null): ApiResult<JsonObject> =
+        safe { api.api().researchArena(symbol) }
+
+    suspend fun portfolioRisk(): ApiResult<JsonObject> =
+        safe { api.api().portfolioRisk() }
+
+    suspend fun systemObservability(): ApiResult<JsonObject> =
+        safe { api.api().systemObservability() }
+
+    suspend fun systemVenues(): ApiResult<JsonObject> =
+        safe { api.api().systemVenues() }
+
+    suspend fun autonomousLoopStatus(symbol: String = "BTCUSDT", interval: String = "15m"): ApiResult<JsonObject> =
+        safe { api.api().autonomousLoopStatus(symbol, interval) }
+
+    suspend fun triggerAutonomousLoopTick(body: JsonObject): ApiResult<JsonObject> =
+        safe { api.api().triggerAutonomousLoopTick(body) }
+
+    suspend fun triggerTradeAttribution(body: JsonObject): ApiResult<JsonObject> =
+        safe { api.api().triggerTradeAttribution(body) }
+
     suspend fun learningPerformance(): ApiResult<LearningPerformanceDto> =
         safe { api.api().learningPerformance() }
 

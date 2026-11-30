@@ -46,10 +46,17 @@ import dev.aion.app.ui.components.SkeletonBlock
 import dev.aion.app.ui.formatTime
 import dev.aion.app.ui.theme.AionColors
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.contentOrNull
 
 class SystemViewModel(container: AppContainer) : BaseViewModel(container) {
 
     val status = MutableStateFlow(Loadable<SystemStatusDto>())
+    val observability = MutableStateFlow(Loadable<JsonObject>())
+    val venues = MutableStateFlow(Loadable<JsonObject>())
+    val autonomousLoop = MutableStateFlow(Loadable<JsonObject>())
 
     init {
         refresh()
@@ -57,6 +64,9 @@ class SystemViewModel(container: AppContainer) : BaseViewModel(container) {
 
     fun refresh() {
         load(status) { container.repository.systemStatus() }
+        load(observability) { container.repository.systemObservability() }
+        load(venues) { container.repository.systemVenues() }
+        load(autonomousLoop) { container.repository.autonomousLoopStatus() }
     }
 }
 
@@ -64,6 +74,9 @@ class SystemViewModel(container: AppContainer) : BaseViewModel(container) {
 fun SystemScreen(container: AppContainer, onNavigate: (String) -> Unit) {
     val vm: SystemViewModel = aionViewModel(container) { SystemViewModel(it) }
     val state by vm.status.collectAsState()
+    val obsState by vm.observability.collectAsState()
+    val venuesState by vm.venues.collectAsState()
+    val loopState by vm.autonomousLoop.collectAsState()
 
     GlobalRefreshEffect(container) { vm.refresh() }
 
@@ -213,8 +226,33 @@ fun SystemScreen(container: AppContainer, onNavigate: (String) -> Unit) {
         }
 
         item {
+            AionCard {
+                SectionHeader(title = "AION 3.0 自主闭环与生产观测", subtitle = "PHASE 09 · v2.20")
+                Spacer(Modifier.height(8.dp))
+                val loop = loopState.data
+                val obs = obsState.data
+                val metrics = obs?.get("metrics") as? JsonObject
+                KeyValueRow("闭环总体状态", (loop?.get("overall_status") as? JsonPrimitive)?.contentOrNull ?: "—")
+                KeyValueRow("观测状态", (obs?.get("status") as? JsonPrimitive)?.contentOrNull ?: "—")
+                KeyValueRow("最大行情延迟(s)", (metrics?.get("market_staleness_max_seconds") as? JsonPrimitive)?.contentOrNull ?: "—")
+                KeyValueRow("滚动 24h 模型花费($)", (metrics?.get("model_cost_usd_24h") as? JsonPrimitive)?.contentOrNull ?: "—")
+                KeyValueRow("无保护实盘仓位", (metrics?.get("live_positions_unprotected") as? JsonPrimitive)?.contentOrNull ?: "0")
+                val venueList = (venuesState.data?.get("venues") as? JsonArray).orEmpty()
+                if (venueList.isNotEmpty()) {
+                    HorizontalDivider(color = AionColors.Border.copy(alpha = 0.5f), modifier = Modifier.padding(vertical = 6.dp))
+                    venueList.forEach { el ->
+                        val v = el as? JsonObject ?: return@forEach
+                        val vid = (v["venue_id"] as? JsonPrimitive)?.contentOrNull ?: "unknown"
+                        val iso = (v["isolated"] as? JsonPrimitive)?.contentOrNull == "true"
+                        HealthRow(vid, if (iso) "已隔离" else "正常", !iso)
+                    }
+                }
+            }
+        }
+
+        item {
             Text(
-                "PAPER = 模拟撮合；TESTNET = 交易所测试网；MAINNET = 真实主网资金。",
+                "PAPER = 模拟撮合；TESTNET = 交易所测试网；MAINNET = 真实主网资金。", 
                 style = MaterialTheme.typography.labelSmall,
                 color = AionColors.Muted,
                 modifier = Modifier.padding(bottom = 8.dp),

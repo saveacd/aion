@@ -53,6 +53,11 @@ fun ResearchLabScreen(container: AppContainer) {
     var factorValidations by remember { mutableStateOf<List<JsonObject>>(emptyList()) }
     var candidateBacktests by remember { mutableStateOf<List<JsonObject>>(emptyList()) }
     var paperTrades by remember { mutableStateOf<List<JsonObject>>(emptyList()) }
+    var researchNetwork by remember { mutableStateOf<JsonObject?>(null) }
+    var lineageGraph by remember { mutableStateOf<JsonObject?>(null) }
+    var qdArchive by remember { mutableStateOf<JsonObject?>(null) }
+    var ccArena by remember { mutableStateOf<JsonObject?>(null) }
+    var marketQuality by remember { mutableStateOf<JsonObject?>(null) }
     var symbol by remember { mutableStateOf("BTCUSDT") }
     var interval by remember { mutableStateOf("15m") }
     var horizon by remember { mutableStateOf("8") }
@@ -78,6 +83,11 @@ fun ResearchLabScreen(container: AppContainer) {
                 sessions = api.paperSessions().mapNotNull { it as? JsonObject }
                 ensembles = api.researchEnsembles(symbol).mapNotNull { it as? JsonObject }
                 approvals = api.researchApprovals().mapNotNull { it as? JsonObject }
+                researchNetwork = runCatching { api.researchNetwork() }.getOrNull()
+                lineageGraph = runCatching { api.researchLineage(symbol, 30) }.getOrNull()
+                qdArchive = runCatching { api.qdArchive(symbol) }.getOrNull()
+                ccArena = runCatching { api.researchArena(symbol) }.getOrNull()
+                marketQuality = runCatching { api.marketQuality(symbol) }.getOrNull()
                 reviewQueue = if (isAdmin) {
                     api.strategyReviewQueue().items.filter { it.state == "SHADOW" && it.createdBy != me.username }.flatMap { strategy ->
                         val strategyId = strategy.id ?: return@flatMap emptyList()
@@ -181,6 +191,20 @@ fun ResearchLabScreen(container: AppContainer) {
         contentPadding = androidx.compose.foundation.layout.PaddingValues(16.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
+        item {
+            AionCard {
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text("AION 3.0 研究观测中心", style = MaterialTheme.typography.titleMedium, color = AionColors.Text)
+                    val labsCount = (researchNetwork?.get("laboratories") as? JsonArray)?.size ?: 0
+                    val nodesCount = (lineageGraph?.get("node_count") as? JsonPrimitive)?.contentOrNull ?: "0"
+                    val qdCount = ((qdArchive?.get("items") ?: qdArchive?.get("entries")) as? JsonArray)?.size ?: 0
+                    val dqGrade = (marketQuality?.get("grade") as? JsonPrimitive)?.contentOrNull ?: "N/A"
+                    val champName = ((ccArena?.get("champion") as? JsonObject)?.get("name") as? JsonPrimitive)?.contentOrNull ?: "暂无"
+                    Text("异质实验室：$labsCount 个 · 谱系节点：$nodesCount · QD 优胜档案：$qdCount", color = AionColors.Muted)
+                    Text("数据质量评级：$dqGrade · 当前冠军策略：$champName", color = AionColors.Muted)
+                }
+            }
+        }
         item {
             AionCard {
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {

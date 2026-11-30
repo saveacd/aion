@@ -73,7 +73,9 @@ import dev.aion.app.ui.theme.AionColors
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.contentOrNull
 
 class RiskViewModel(container: AppContainer) : BaseViewModel(container) {
 
@@ -82,6 +84,7 @@ class RiskViewModel(container: AppContainer) : BaseViewModel(container) {
     val decisions = MutableStateFlow(Loadable<RiskDecisionsResponse>())
     val system = MutableStateFlow(Loadable<SystemStatusDto>())
     val accountRisk = MutableStateFlow(Loadable<RiskStateDto>())
+    val portfolioRisk = MutableStateFlow(Loadable<JsonObject>())
 
     val controlBusy = MutableStateFlow(false)
     val controlError = MutableStateFlow<String?>(null)
@@ -96,6 +99,7 @@ class RiskViewModel(container: AppContainer) : BaseViewModel(container) {
 
     fun refresh() {
         load(accountRisk) { container.repository.riskState() }
+        load(portfolioRisk) { container.repository.portfolioRisk() }
         load(policy) { container.repository.policy() }
         load(events) { container.repository.riskEvents(50) }
         load(decisions) { container.repository.decisions(30) }
@@ -170,6 +174,7 @@ fun RiskScreen(container: AppContainer) {
     val decisionsState by vm.decisions.collectAsState()
     val systemState by vm.system.collectAsState()
     val accountRisk by vm.accountRisk.collectAsState()
+    val portfolioRiskState by vm.portfolioRisk.collectAsState()
     val controlBusy by vm.controlBusy.collectAsState()
     val controlError by vm.controlError.collectAsState()
     val policySaving by vm.policySaving.collectAsState()
@@ -245,6 +250,23 @@ fun RiskScreen(container: AppContainer) {
                     Text(state.reasonCodes.joinToString("、").ifBlank { "当前未报告账户级拦截" })
                 } else {
                     Text("读取账户状态…", color = AionColors.Muted)
+                }
+            }
+        }
+        item {
+            AionCard {
+                SectionHeader(title = "组合级风控（v2.19）", subtitle = "UTC 时间戳对齐 VaR / ES / 相关性")
+                Spacer(Modifier.height(8.dp))
+                val pr = portfolioRiskState.data
+                val varObj = pr?.get("var") as? JsonObject
+                val corrObj = pr?.get("correlation") as? JsonObject
+                if (pr != null) {
+                    KeyValueRow("95% VaR ($)", (varObj?.get("var_95_usd") as? JsonPrimitive)?.contentOrNull ?: "0")
+                    KeyValueRow("95% Expected Shortfall ($)", (varObj?.get("es_95_usd") as? JsonPrimitive)?.contentOrNull ?: "0")
+                    KeyValueRow("对齐口径", (varObj?.get("alignment_mode") as? JsonPrimitive)?.contentOrNull ?: "timestamp_intersection")
+                    KeyValueRow("有效独立押注", (corrObj?.get("effective_bets") as? JsonPrimitive)?.contentOrNull ?: "—")
+                } else {
+                    Text("组合风险快照暂不可用", color = AionColors.Muted)
                 }
             }
         }
