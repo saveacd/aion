@@ -174,7 +174,8 @@ async def assess_closed_loop_readiness(
             "stage": "3_STRATEGY_EVOLUTION_ARENA",
             "status": "READY",
             "champion": arena.get("champion"),
-            "challengers_count": len(arena.get("challengers", [])),
+            "challengers_count": len(arena.get("leaderboard") or arena.get("challengers") or []),
+            "recommended_promotion": arena.get("winner") or arena.get("recommended_promotion"),
         },
         {
             "stage": "4_RISK_AND_VENUE_ISOLATION",
@@ -369,8 +370,8 @@ async def run_autonomous_closed_loop_tick(
         else None,
         "strategy_governance": {
             "champion": strategy_arena.get("champion"),
-            "challengers_count": len(strategy_arena.get("challengers", [])),
-            "recommended_promotion": strategy_arena.get("recommended_promotion"),
+            "challengers_count": len(strategy_arena.get("leaderboard") or strategy_arena.get("challengers") or []),
+            "recommended_promotion": strategy_arena.get("winner") or strategy_arena.get("recommended_promotion"),
         },
         "attribution": attribution_result,
         "resource_optimization": resource_plan,

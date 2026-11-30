@@ -306,7 +306,7 @@ alembic heads
 - PAPER 模拟会话与模拟交易记录；
 - 策略审批记录。
 
-当前迁移链的最新 revision 为 `bd214e849e35`。不要在未备份、未验证的生产数据库上随意执行 downgrade。
+当前迁移链的最新 revision 为 `d318f9b53c21`。不要在未备份、未验证的生产数据库上随意执行 downgrade。
 
 ### 主要 API 路径
 

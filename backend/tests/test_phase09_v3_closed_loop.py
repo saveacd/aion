@@ -235,3 +235,31 @@ async def test_phase09_assess_readiness_reports_six_stages() -> None:
     assert len(snap["stages"]) == 6
     assert snap["safety_invariants"]["risk_engine_enforced"] is True
     assert snap["safety_invariants"]["api_secrets_accessible_to_agents"] is False
+
+
+@pytest.mark.asyncio
+async def test_autonomous_loop_reads_arena_leaderboard_and_winner(monkeypatch) -> None:
+    """Ensure PHASE 09 closed loop reads real strategy_governance keys (`leaderboard`, `winner`)."""
+    from aion.services import autonomous_loop as loop_mod
+
+    fake_arena = {
+        "champion": {"strategy_id": "s1", "name": "ChampV1", "healthy": True},
+        "leaderboard": [{"candidate_id": "c1", "name": "ChallengerAlpha", "score": 0.88}],
+        "winner": {"candidate_id": "c1", "name": "ChallengerAlpha", "score": 0.88},
+    }
+    monkeypatch.setattr("aion.services.observability.collect_business_metrics", AsyncMock(return_value={"model_cost_usd_24h": 0.1}))
+    monkeypatch.setattr("aion.services.observability.evaluate_production_alerts", lambda _m: [])
+    monkeypatch.setattr("aion.exchange.venue.can_open_new_risk_shared", AsyncMock(return_value=(True, None)))
+    monkeypatch.setattr("aion.services.research_lineage.query_lineage_graph", AsyncMock(return_value={"node_count": 2, "edge_count": 1, "counts_by_type": {}}))
+    monkeypatch.setattr("aion.services.strategy_governance.run_champion_challenger_arena", AsyncMock(return_value=fake_arena))
+    monkeypatch.setattr(loop_mod, "load_lab_contributions", AsyncMock(return_value={}))
+
+    snap = await loop_mod.assess_closed_loop_readiness(
+        AsyncMock(),
+        settings=SimpleNamespace(model_daily_budget_usd=10.0, mainnet_enabled=False),
+        user_id=uuid.uuid4(),
+        symbol="BTCUSDT",
+    )
+    stage3 = next(s for s in snap["stages"] if s["stage"] == "3_STRATEGY_EVOLUTION_ARENA")
+    assert stage3["challengers_count"] == 1
+    assert stage3["recommended_promotion"]["name"] == "ChallengerAlpha"
