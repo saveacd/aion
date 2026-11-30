@@ -1017,12 +1017,13 @@ async function loadRisk() {
           </div>`).join("") : '<div class="mutedbox">暂无风控事件</div>'}
       </div>
       <div class="card"><h2>组合级风险与压力测试（v2.19）</h2>
-        ${portRisk ? `<div class="kv">
-          <span class="k">95% VaR</span><span class="v">${money(portRisk.var?.var_95_usd ?? 0)}</span>
-          <span class="k">95% Expected Shortfall</span><span class="v">${money(portRisk.var?.es_95_usd ?? 0)}</span>
-          <span class="k">对齐口径</span><span class="v">${esc(portRisk.var?.alignment_mode || "timestamp_intersection")}</span>
-          <span class="k">有效独立押注</span><span class="v">${n(portRisk.correlation?.effective_bets ?? 0, 2)}</span>
-        </div>` : '<div class="mutedbox">组合风险数据暂不可用</div>'}
+        ${portRisk ? (() => { const pv = portRisk.current_var_es || portRisk.var || {}; const pc = portRisk.correlation || {}; const st = portRisk.stress_testing || {}; return `<div class="kv">
+          <span class="k">95% VaR</span><span class="v">${money(pv.var_95_usd ?? 0)}</span>
+          <span class="k">95% Expected Shortfall</span><span class="v">${money(pv.es_95_usd ?? 0)}</span>
+          <span class="k">对齐口径</span><span class="v">${esc(pv.alignment_mode || pc.alignment_mode || "timestamp_intersection")}</span>
+          <span class="k">有效独立押注</span><span class="v">${n(pc.effective_uncorrelated_bets ?? pc.effective_bets ?? 0, 2)}</span>
+          <span class="k">压力测试最差亏损</span><span class="v">${money(st.worst_loss_usd ?? 0)} (${pct(st.worst_loss_pct ?? 0, 2)})</span>
+        </div>`; })() : '<div class="mutedbox">组合风险数据暂不可用</div>'}
         <div class="inline" style="margin-top:10px">
           <button class="btn small secondary" onclick="runPortfolioStressTest()">运行五情景压力测试</button>
           <span id="risk-stress-out" class="li-sub"></span>
@@ -1388,10 +1389,14 @@ async function loadResearchLab() {
     $("rl-paper").innerHTML = sessions.length ? sessions.map(x => { const m = x.metrics || {}; return `<div class="list-row"><b>${esc(x.name)}</b><span class="status ${esc(x.status)}">${esc(x.status)}</span><small>已实现资金 ${money(x.current_cash)} / 初始 ${money(x.initial_cash)}</small><small>权益 ${money(m.equity ?? x.current_cash)} · 未实现 ${money(m.unrealized_pnl ?? 0)} · 最大回撤 ${pct(m.max_drawdown_pct ?? 0, 2)} · 已平仓 ${Number(m.trades || 0)} 笔</small><small>${m.engine === "AUTO_MARKET_PAPER_V1" ? "自动行情驱动 PAPER" : "手动 PAPER"} · ${m.last_processed_candle ? "更新 " + esc(m.last_processed_candle) : "等待行情"}</small></div>`; }).join("") : "暂无 PAPER 观察账户";
     $("rl-paper-trades").innerHTML = paperTrades.length ? paperTrades.map(t => `<div class="list-row"><b>${esc(t.symbol)} · ${esc(t.side)}</b><span class="status ${esc(t.status)}">${esc(t.status)}</span><small>数量 ${n(t.quantity, 6)} · 入场 ${money(t.entry_price)} · 出场 ${t.exit_price == null ? "未平仓" : money(t.exit_price)}</small><small>手续费 ${money(t.fees)} · PnL ${t.pnl == null ? "未结算" : money(t.pnl)} · ${dt(t.opened_at)}</small></div>`).join("") : "最近 5 个 PAPER 账户暂无模拟交易";
     $("rl-network").innerHTML = netTopo?.laboratories?.length ? netTopo.laboratories.map(l => `<div class="list-row"><b>${esc(l.title)}</b><small>${esc(l.economic_mechanism)} · 算子 ${esc((l.allowed_operators || []).join("/"))}</small></div>`).join("") : "研究网络暂不可用";
-    $("rl-lineage").innerHTML = `${dqCard ? `<div class="list-row"><b>BTCUSDT 数据质量评分：${esc(dqCard.grade || "N/A")}</b><small>可用:${dqCard.eligible ? "是" : "否"} · 时钟偏差:${dqCard.clock_skew?.severity || "UNVERIFIED"} · 延迟:${n(dqCard.snapshot_staleness_seconds ?? -1, 1)}s</small></div>` : ""}${lineage ? `<div class="list-row"><b>谱系图谱：${Number(lineage.node_count || 0)} 节点 / ${Number(lineage.edge_count || 0)} 条边</b><small>${Object.entries(lineage.counts_by_type || {}).map(([k, v]) => esc(k) + ":" + v).join(" · ") || "暂无记录"}</small></div>` : "暂无谱系记录"}`;
-    const qdItems = qdRes?.items || qdRes?.entries || [];
+    const dqOk = Boolean(dqCard?.research_eligible ?? dqCard?.eligible);
+    const dqDelay = dqCard?.staleness_seconds ?? dqCard?.snapshot_staleness_seconds;
+    $("rl-lineage").innerHTML = `${dqCard ? `<div class="list-row"><b>BTCUSDT 数据质量评分：${esc(dqCard.grade || "N/A")}</b><small>可用:${dqOk ? "是" : "否"} · 时钟偏差:${esc(dqCard.clock_skew?.severity || "UNVERIFIED")} · 延迟:${dqDelay == null ? "—" : n(dqDelay, 1) + "s"}</small></div>` : ""}${lineage ? `<div class="list-row"><b>谱系图谱：${Number(lineage.node_count || 0)} 节点 / ${Number(lineage.edge_count || 0)} 条边</b><small>${Object.entries(lineage.counts_by_type || {}).map(([k, v]) => esc(k) + ":" + v).join(" · ") || "暂无记录"}</small></div>` : "暂无谱系记录"}`;
+    const qdItems = qdRes?.elites || qdRes?.items || qdRes?.entries || [];
     $("rl-qd").innerHTML = qdItems.length ? qdItems.slice(0, 8).map(e => `<div class="list-row"><b>${esc(e.economic_mechanism)} · ${esc(e.primary_regime)}</b><small>Rank IC ${n(e.rank_ic, 4)} · 净收益 ${pct(Number(e.net_return || 0) * 100, 3)} · 周期 ${esc(e.horizon_bucket)}</small></div>`).join("") : "暂无通过严格裁判的 QD 优胜因子";
-    $("rl-cc-arena").innerHTML = ccArena ? `<div class="list-row"><b>冠军：${esc(ccArena.champion?.name || "暂无")}</b><span class="status ${ccArena.champion?.healthy ? "ACTIVE" : "WARN"}">${ccArena.champion ? (ccArena.champion.healthy ? "健康" : "衰减预警") : "空缺"}</span><small>挑战者数量：${(ccArena.challengers || []).length} · 推荐晋级：${esc(ccArena.recommended_promotion?.candidate_name || "无")}</small></div>` : "竞技场暂不可用";
+    const ccChallengers = ccArena?.leaderboard || ccArena?.challengers || [];
+    const ccWinner = ccArena?.winner?.name || ccArena?.recommended_promotion?.candidate_name || "无";
+    $("rl-cc-arena").innerHTML = ccArena ? `<div class="list-row"><b>冠军：${esc(ccArena.champion?.name || "暂无")}</b><span class="status ${ccArena.champion?.healthy ? "ACTIVE" : "WARN"}">${ccArena.champion ? (ccArena.champion.healthy ? "健康" : "衰减预警") : "空缺"}</span><small>挑战者数量：${ccChallengers.length} · 推荐晋级：${esc(ccWinner)}</small></div>` : "竞技场暂不可用";
   } catch (e) {
     ["rl-tasks","rl-candidates","rl-compare","rl-paper","rl-paper-trades"].forEach(id => $(id).textContent = "加载失败：" + e.message);
   }
@@ -1445,8 +1450,21 @@ async function runPortfolioStressTest() {
   const out = $("risk-stress-out");
   if (out) out.textContent = "压力测试中…";
   try {
-    const res = await api("/risk/stress-test", {method:"POST", body:JSON.stringify({})});
-    if (out) out.textContent = `最差情景亏损：${money(res.worst_loss_usd ?? 0)} (${pct(res.worst_loss_pct ?? 0, 2)})`;
+    const port = await api("/risk/portfolio");
+    const st = port?.stress_testing;
+    if (st && (st.scenarios || []).length) {
+      if (out) out.textContent = `当前持仓最差情景(${st.worst_scenario || "—"})：${money(st.worst_loss_usd ?? 0)} (${pct(st.worst_loss_pct ?? 0, 2)})`;
+      return;
+    }
+    const res = await api("/risk/stress-test", {
+      method: "POST",
+      body: JSON.stringify({
+        equity_usd: "10000",
+        used_margin_usd: "500",
+        exposures: [{ symbol: "BTCUSDT", position_side: "LONG", notional_usd: "1000" }],
+      }),
+    });
+    if (out) out.textContent = `空仓基准模拟($1,000 BTC多头)最差亏损：${money(res.worst_loss_usd ?? 0)} (${pct(res.worst_loss_pct ?? 0, 2)})`;
   } catch (e) { if (out) out.textContent = "失败：" + e.message; }
 }
 async function toggleVenueIsolation(venueId, isolate) {
@@ -1480,7 +1498,7 @@ async function runTradeAttributionUi() {
   if (out) out.textContent = "归因立项分析中…";
   try {
     const sym = ($("rl-symbol")?.value || "BTCUSDT").trim().toUpperCase();
-    const res = await api("/learning/attribution", {method:"POST", body:JSON.stringify({symbol:sym})});
+    const res = await api("/learning/attribution?symbol=" + encodeURIComponent(sym), {method:"POST"});
     if (out) out.textContent = `已分析 ${res.evaluated_outcomes || 0} 笔成交 · 新立项 ${(res.spawned_task_ids || []).length} 个研究任务`;
     loadResearchLab();
   } catch (e) { if (out) out.textContent = "失败：" + e.message; }
