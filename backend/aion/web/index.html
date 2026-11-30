@@ -967,12 +967,16 @@ async function loadAI() {
 async function loadRisk() {
   const el = $("p-risk");
   try {
-    const [pol, events, decisions, sys, accountRisk] = await Promise.all([
+    const [pol, events, decisions, sys, accountRisk, portRisk, obs, venuesRes, loopSnap] = await Promise.all([
       api("/risk/policy").catch(() => null),
       api("/risk/events?limit=10").catch(() => ({ items: [] })),
       api("/risk/decisions?limit=10").catch(() => ({ items: [] })),
       api("/system/status").catch(() => null),
       api("/risk/state").catch(() => null),
+      api("/risk/portfolio").catch(() => null),
+      api("/system/observability").catch(() => null),
+      api("/system/venues").catch(() => null),
+      api("/system/autonomous-loop").catch(() => null),
     ]);
     const p = pol?.policy;
     const ctl = sys?.controls;
@@ -1011,6 +1015,43 @@ async function loadRisk() {
             <div class="li-top"><b>${esc(e.code)}</b><span class="status ${esc(e.severity)}">${esc(e.severity)}</span></div>
             <div class="li-sub">${esc(e.message)}${e.symbol ? " · " + esc(e.symbol) : ""} · ${ago(e.created_at)}</div>
           </div>`).join("") : '<div class="mutedbox">暂无风控事件</div>'}
+      </div>
+      <div class="card"><h2>组合级风险与压力测试（v2.19）</h2>
+        ${portRisk ? `<div class="kv">
+          <span class="k">95% VaR</span><span class="v">${money(portRisk.var?.var_95_usd ?? 0)}</span>
+          <span class="k">95% Expected Shortfall</span><span class="v">${money(portRisk.var?.es_95_usd ?? 0)}</span>
+          <span class="k">对齐口径</span><span class="v">${esc(portRisk.var?.alignment_mode || "timestamp_intersection")}</span>
+          <span class="k">有效独立押注</span><span class="v">${n(portRisk.correlation?.effective_bets ?? 0, 2)}</span>
+        </div>` : '<div class="mutedbox">组合风险数据暂不可用</div>'}
+        <div class="inline" style="margin-top:10px">
+          <button class="btn small secondary" onclick="runPortfolioStressTest()">运行五情景压力测试</button>
+          <span id="risk-stress-out" class="li-sub"></span>
+        </div>
+      </div>
+      <div class="card"><h2>多市场隔离与生产观测（v2.20–v2.21）</h2>
+        ${obs ? `<div class="kv">
+          <span class="k">观测状态</span><span class="v">${esc(obs.status)}</span>
+          <span class="k">最大行情延迟</span><span class="v">${n(obs.metrics?.market_staleness_max_seconds ?? -1, 1)}s</span>
+          <span class="k">滚动 24h 模型花费</span><span class="v">${money(obs.metrics?.model_cost_usd_24h ?? 0, 4)}</span>
+          <span class="k">滚动 24h 拒单率</span><span class="v">${pct((obs.metrics?.order_rejection_rate_24h ?? 0) * 100, 2)}</span>
+          <span class="k">无保护实盘仓位</span><span class="v">${Number(obs.metrics?.live_positions_unprotected ?? 0)}</span>
+        </div>` : '<div class="mutedbox">生产观测暂不可用</div>'}
+        ${(obs?.alerts || []).length ? obs.alerts.map(a => `<div class="list-item"><div class="li-top"><b>${esc(a.code)}</b><span class="status ${esc(a.severity)}">${esc(a.severity)}</span></div><div class="li-sub">${esc(a.message)}</div></div>`).join("") : ""}
+        ${(venuesRes?.venues || []).length ? `<div class="sep"></div>` + venuesRes.venues.map(v => `
+          <div class="list-item">
+            <div class="li-top"><b>${esc(v.venue_id)} (${esc(v.market_kind)})</b><span class="status ${v.isolated ? "WARN" : "ACTIVE"}">${v.isolated ? "已隔离" : "正常"}</span></div>
+            <div class="li-sub">支持做空:${v.supports_short ? "是" : "否"} · 保护单:${v.supports_algo_protection ? "是" : "否"}${v.isolation_reason ? " · " + esc(v.isolation_reason) : ""}</div>
+            ${S.me?.is_admin ? `<button class="btn small secondary" style="margin-top:6px" onclick="toggleVenueIsolation('${esc(v.venue_id)}', ${!v.isolated})">${v.isolated ? "解除隔离" : "隔离市场"}</button>` : ""}
+          </div>`).join("") : ""}
+      </div>
+      <div class="card"><h2>AION 3.0 自主闭环状态（PHASE 09）</h2>
+        ${loopSnap ? `<div class="li-sub">总体状态：<b>${esc(loopSnap.overall_status)}</b> · 版本 ${esc(loopSnap.version)} · 风控强制：${loopSnap.safety_invariants?.risk_engine_enforced ? "是" : "否"} · 禁止直接下单：${loopSnap.safety_invariants?.direct_order_execution_enabled ? "否" : "是"}</div>
+        <div class="sep"></div>
+        ${(loopSnap.stages || []).map(st => `<div class="list-item"><div class="li-top"><b>${esc(st.stage)}</b><span class="status ${esc(st.status)}">${esc(st.status)}</span></div></div>`).join("")}` : '<div class="mutedbox">闭环状态暂不可用</div>'}
+        <div class="inline" style="margin-top:10px">
+          <button class="btn small secondary" onclick="triggerAutonomousLoopTick()">执行一轮安全闭环巡检（不下单）</button>
+          <span id="v3-loop-out" class="li-sub"></span>
+        </div>
       </div>
       <div class="card"><h2>最近风控决策</h2>
         ${(decisions.items || []).length ? decisions.items.map(d => `
@@ -1303,11 +1344,27 @@ async function loadResearchLab() {
     <div class="card"><h3>策略横向比较</h3><div id="rl-compare" class="stack">加载中…</div></div>
     <div class="card"><h3>PAPER 并行观察账户</h3><div id="rl-paper" class="stack">加载中…</div></div>
     <div class="card"><h3>PAPER 模拟交易明细（最近 5 个账户）</h3><div id="rl-paper-trades" class="stack">加载中…</div></div>
+    <div class="grid2">
+      <div class="card"><h3>六大异质实验室与盲测竞技场（v2.18）</h3><div id="rl-network" class="stack">加载中…</div>
+        <div class="inline" style="margin-top:10px"><button class="btn small secondary" onclick="runBlindArenaCycleUi()">执行盲测竞技场</button><button class="btn small secondary" onclick="runTradeAttributionUi()">触发交易归因立项</button></div>
+        <div id="rl-arena-action" class="li-sub" style="margin-top:6px"></div>
+      </div>
+      <div class="card"><h3>研究谱系图谱与数据质量评分（v2.15 / v2.18）</h3><div id="rl-lineage" class="stack">加载中…</div></div>
+    </div>
+    <div class="grid2">
+      <div class="card"><h3>质量—多样性优胜档案（QD Archive · v2.16-B）</h3><div id="rl-qd" class="stack">加载中…</div></div>
+      <div class="card"><h3>Champion–Challenger 竞技场（v2.17）</h3><div id="rl-cc-arena" class="stack">加载中…</div></div>
+    </div>
     <div class="notice">安全边界：候选策略不会自动发布或创建主网订单；正式策略仍需经过回测、PAPER 观察和人工审批。</div>`;
   try {
-    const [tasks, candidates, sessions, comparison] = await Promise.all([
+    const [tasks, candidates, sessions, comparison, netTopo, lineage, qdRes, ccArena, dqCard] = await Promise.all([
       api("/factors/research/tasks"), api("/research-lab/candidates"),
-      api("/research-lab/paper/sessions"), api("/research-lab/compare")
+      api("/research-lab/paper/sessions"), api("/research-lab/compare"),
+      api("/agents/research-network").catch(() => null),
+      api("/agents/lineage?limit=30").catch(() => null),
+      api("/factors/qd-archive").catch(() => null),
+      api("/research-lab/arena?symbol=BTCUSDT").catch(() => null),
+      api("/market/quality/BTCUSDT").catch(() => null),
     ]);
     const paperTrades = (await Promise.all(sessions.slice(0, 5).map(async session => {
       try { return await api(`/research-lab/paper/sessions/${session.id}/trades`); }
@@ -1330,6 +1387,11 @@ async function loadResearchLab() {
     $("rl-compare").innerHTML = comparison.length ? comparison.map(x => { const o = x.out_of_sample || {}; const p = x.paper || {}; const pm = p.metrics || {}; return `<div class="list-row"><b>${esc(x.name)} · ${esc(x.strategy_kind)}</b><span class="status ${x.passed ? "ACTIVE" : "WATCH"}">${esc(x.gate)}</span><small>评分 ${n(Number(x.score || 0), 3)} · OOS 收益 ${pct(Number(o.total_return || 0) * 100, 2)} · 夏普 ${n(o.sharpe, 2)} · 最大回撤 ${pct(o.max_drawdown_pct, 2)} · 交易 ${Number(o.trade_count || 0)} 笔</small><small>${p.session_id ? `PAPER ${esc(p.status)} · 权益 ${money(pm.equity ?? p.current_cash)} · 回撤 ${pct(pm.max_drawdown_pct ?? 0, 2)}` : "尚未进入 PAPER 观察"}</small></div>`; }).join("") : "暂无可比较策略";
     $("rl-paper").innerHTML = sessions.length ? sessions.map(x => { const m = x.metrics || {}; return `<div class="list-row"><b>${esc(x.name)}</b><span class="status ${esc(x.status)}">${esc(x.status)}</span><small>已实现资金 ${money(x.current_cash)} / 初始 ${money(x.initial_cash)}</small><small>权益 ${money(m.equity ?? x.current_cash)} · 未实现 ${money(m.unrealized_pnl ?? 0)} · 最大回撤 ${pct(m.max_drawdown_pct ?? 0, 2)} · 已平仓 ${Number(m.trades || 0)} 笔</small><small>${m.engine === "AUTO_MARKET_PAPER_V1" ? "自动行情驱动 PAPER" : "手动 PAPER"} · ${m.last_processed_candle ? "更新 " + esc(m.last_processed_candle) : "等待行情"}</small></div>`; }).join("") : "暂无 PAPER 观察账户";
     $("rl-paper-trades").innerHTML = paperTrades.length ? paperTrades.map(t => `<div class="list-row"><b>${esc(t.symbol)} · ${esc(t.side)}</b><span class="status ${esc(t.status)}">${esc(t.status)}</span><small>数量 ${n(t.quantity, 6)} · 入场 ${money(t.entry_price)} · 出场 ${t.exit_price == null ? "未平仓" : money(t.exit_price)}</small><small>手续费 ${money(t.fees)} · PnL ${t.pnl == null ? "未结算" : money(t.pnl)} · ${dt(t.opened_at)}</small></div>`).join("") : "最近 5 个 PAPER 账户暂无模拟交易";
+    $("rl-network").innerHTML = netTopo?.laboratories?.length ? netTopo.laboratories.map(l => `<div class="list-row"><b>${esc(l.title)}</b><small>${esc(l.economic_mechanism)} · 算子 ${esc((l.allowed_operators || []).join("/"))}</small></div>`).join("") : "研究网络暂不可用";
+    $("rl-lineage").innerHTML = `${dqCard ? `<div class="list-row"><b>BTCUSDT 数据质量评分：${esc(dqCard.grade || "N/A")}</b><small>可用:${dqCard.eligible ? "是" : "否"} · 时钟偏差:${dqCard.clock_skew?.severity || "UNVERIFIED"} · 延迟:${n(dqCard.snapshot_staleness_seconds ?? -1, 1)}s</small></div>` : ""}${lineage ? `<div class="list-row"><b>谱系图谱：${Number(lineage.node_count || 0)} 节点 / ${Number(lineage.edge_count || 0)} 条边</b><small>${Object.entries(lineage.counts_by_type || {}).map(([k, v]) => esc(k) + ":" + v).join(" · ") || "暂无记录"}</small></div>` : "暂无谱系记录"}`;
+    const qdItems = qdRes?.items || qdRes?.entries || [];
+    $("rl-qd").innerHTML = qdItems.length ? qdItems.slice(0, 8).map(e => `<div class="list-row"><b>${esc(e.economic_mechanism)} · ${esc(e.primary_regime)}</b><small>Rank IC ${n(e.rank_ic, 4)} · 净收益 ${pct(Number(e.net_return || 0) * 100, 3)} · 周期 ${esc(e.horizon_bucket)}</small></div>`).join("") : "暂无通过严格裁判的 QD 优胜因子";
+    $("rl-cc-arena").innerHTML = ccArena ? `<div class="list-row"><b>冠军：${esc(ccArena.champion?.name || "暂无")}</b><span class="status ${ccArena.champion?.healthy ? "ACTIVE" : "WARN"}">${ccArena.champion ? (ccArena.champion.healthy ? "健康" : "衰减预警") : "空缺"}</span><small>挑战者数量：${(ccArena.challengers || []).length} · 推荐晋级：${esc(ccArena.recommended_promotion?.candidate_name || "无")}</small></div>` : "竞技场暂不可用";
   } catch (e) {
     ["rl-tasks","rl-candidates","rl-compare","rl-paper","rl-paper-trades"].forEach(id => $(id).textContent = "加载失败：" + e.message);
   }
@@ -1378,6 +1440,50 @@ async function enqueueResearchTask() {
     toast("研究任务已加入队列");
     loadResearchLab();
   } catch (e) { toast(e.message); }
+}
+async function runPortfolioStressTest() {
+  const out = $("risk-stress-out");
+  if (out) out.textContent = "压力测试中…";
+  try {
+    const res = await api("/risk/stress-test", {method:"POST", body:JSON.stringify({})});
+    if (out) out.textContent = `最差情景亏损：${money(res.worst_loss_usd ?? 0)} (${pct(res.worst_loss_pct ?? 0, 2)})`;
+  } catch (e) { if (out) out.textContent = "失败：" + e.message; }
+}
+async function toggleVenueIsolation(venueId, isolate) {
+  try {
+    await api("/system/venues/isolate", {method:"POST", body:JSON.stringify({venue_id:venueId, isolate, reason:"CONSOLE_OPERATOR"})});
+    toast(isolate ? `已隔离 ${venueId}` : `已恢复 ${venueId}`);
+    loadRisk();
+  } catch (e) { toast(e.message); }
+}
+async function triggerAutonomousLoopTick() {
+  const out = $("v3-loop-out");
+  if (out) out.textContent = "闭环巡检中…";
+  try {
+    const res = await api("/system/autonomous-loop/tick", {method:"POST", body:JSON.stringify({symbol:"BTCUSDT", interval:"15m"})});
+    if (out) out.textContent = `状态：${res.status} · 盲测通过：${res.arena?.validated_count ?? 0} · 归因立项：${(res.attribution?.spawned_task_ids || []).length}`;
+    loadRisk();
+  } catch (e) { if (out) out.textContent = "失败：" + e.message; }
+}
+async function runBlindArenaCycleUi() {
+  const out = $("rl-arena-action");
+  if (out) out.textContent = "盲测竞技场运行中…";
+  try {
+    const sym = ($("rl-symbol")?.value || "BTCUSDT").trim().toUpperCase();
+    const res = await api("/agents/research-network/arena", {method:"POST", body:JSON.stringify({symbol:sym, interval:$("rl-interval")?.value || "15m", horizon_bars:Number($("rl-horizon")?.value || 4)})});
+    if (out) out.textContent = `盲测状态：${res.status} · 提交 ${(res.submissions || []).length} 项`;
+    loadResearchLab();
+  } catch (e) { if (out) out.textContent = "失败：" + e.message; }
+}
+async function runTradeAttributionUi() {
+  const out = $("rl-arena-action");
+  if (out) out.textContent = "归因立项分析中…";
+  try {
+    const sym = ($("rl-symbol")?.value || "BTCUSDT").trim().toUpperCase();
+    const res = await api("/learning/attribution", {method:"POST", body:JSON.stringify({symbol:sym})});
+    if (out) out.textContent = `已分析 ${res.evaluated_outcomes || 0} 笔成交 · 新立项 ${(res.spawned_task_ids || []).length} 个研究任务`;
+    loadResearchLab();
+  } catch (e) { if (out) out.textContent = "失败：" + e.message; }
 }
 
 async function loadFactors() {
