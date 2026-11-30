@@ -215,6 +215,12 @@ class AionRepository(
     suspend fun portfolioRisk(): ApiResult<JsonObject> =
         safe { api.api().portfolioRisk() }
 
+    suspend fun portfolioStressTest(body: JsonObject): ApiResult<JsonObject> =
+        safe { api.api().portfolioStressTest(body) }
+
+    suspend fun runResearchArena(body: JsonObject): ApiResult<JsonObject> =
+        safe { api.api().runResearchArena(body) }
+
     suspend fun systemObservability(): ApiResult<JsonObject> =
         safe { api.api().systemObservability() }
 
@@ -227,8 +233,8 @@ class AionRepository(
     suspend fun triggerAutonomousLoopTick(body: JsonObject): ApiResult<JsonObject> =
         safe { api.api().triggerAutonomousLoopTick(body) }
 
-    suspend fun triggerTradeAttribution(body: JsonObject): ApiResult<JsonObject> =
-        safe { api.api().triggerTradeAttribution(body) }
+    suspend fun triggerTradeAttribution(symbol: String? = null): ApiResult<JsonObject> =
+        safe { api.api().triggerTradeAttribution(symbol) }
 
     suspend fun learningPerformance(): ApiResult<LearningPerformanceDto> =
         safe { api.api().learningPerformance() }

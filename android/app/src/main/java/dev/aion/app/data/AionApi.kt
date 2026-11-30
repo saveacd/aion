@@ -213,6 +213,9 @@ interface AionApi {
     @GET("api/v1/agents/research-network")
     suspend fun researchNetwork(): JsonObject
 
+    @POST("api/v1/agents/research-network/arena")
+    suspend fun runResearchArena(@Body body: JsonObject): JsonObject
+
     @GET("api/v1/agents/lineage")
     suspend fun researchLineage(
         @Query("symbol") symbol: String? = null,
@@ -244,7 +247,7 @@ interface AionApi {
     suspend fun triggerAutonomousLoopTick(@Body body: JsonObject): JsonObject
 
     @POST("api/v1/learning/attribution")
-    suspend fun triggerTradeAttribution(@Body body: JsonObject): JsonObject
+    suspend fun triggerTradeAttribution(@Query("symbol") symbol: String? = null): JsonObject
 }
 
 /** Used when the PUT body needs flexible, partially-specified fields. */

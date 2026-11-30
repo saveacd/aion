@@ -45,7 +45,10 @@ import dev.aion.app.ui.components.SectionHeader
 import dev.aion.app.ui.components.SkeletonBlock
 import dev.aion.app.ui.formatTime
 import dev.aion.app.ui.theme.AionColors
+import androidx.lifecycle.viewModelScope
+import dev.aion.app.data.ApiResult
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.launch
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
@@ -57,6 +60,8 @@ class SystemViewModel(container: AppContainer) : BaseViewModel(container) {
     val observability = MutableStateFlow(Loadable<JsonObject>())
     val venues = MutableStateFlow(Loadable<JsonObject>())
     val autonomousLoop = MutableStateFlow(Loadable<JsonObject>())
+    val loopTickBusy = MutableStateFlow(false)
+    val loopTickResult = MutableStateFlow<String?>(null)
 
     init {
         refresh()
@@ -68,6 +73,27 @@ class SystemViewModel(container: AppContainer) : BaseViewModel(container) {
         load(venues) { container.repository.systemVenues() }
         load(autonomousLoop) { container.repository.autonomousLoopStatus() }
     }
+
+    fun triggerLoopTick() {
+        if (loopTickBusy.value) return
+        loopTickBusy.value = true
+        loopTickResult.value = null
+        viewModelScope.launch {
+            when (val res = container.repository.triggerAutonomousLoopTick(JsonObject(emptyMap()))) {
+                is ApiResult.Success -> {
+                    val status = (res.data["status"] as? JsonPrimitive)?.contentOrNull ?: "COMPLETED"
+                    val validated = ((res.data["arena"] as? JsonObject)?.get("validated_count") as? JsonPrimitive)?.contentOrNull ?: "0"
+                    val spawned = ((res.data["attribution"] as? JsonObject)?.get("spawned_task_ids") as? JsonArray)?.size ?: 0
+                    loopTickResult.value = "巡检状态：$status · 盲测通过 $validated · 归因立项 $spawned"
+                    refresh()
+                }
+                is ApiResult.Failure -> {
+                    loopTickResult.value = "巡检失败：${res.userMessage()}"
+                }
+            }
+            loopTickBusy.value = false
+        }
+    }
 }
 
 @Composable
@@ -77,6 +103,8 @@ fun SystemScreen(container: AppContainer, onNavigate: (String) -> Unit) {
     val obsState by vm.observability.collectAsState()
     val venuesState by vm.venues.collectAsState()
     val loopState by vm.autonomousLoop.collectAsState()
+    val loopTickBusy by vm.loopTickBusy.collectAsState()
+    val loopTickResult by vm.loopTickResult.collectAsState()
 
     GlobalRefreshEffect(container) { vm.refresh() }
 
@@ -246,6 +274,19 @@ fun SystemScreen(container: AppContainer, onNavigate: (String) -> Unit) {
                         val iso = (v["isolated"] as? JsonPrimitive)?.contentOrNull == "true"
                         HealthRow(vid, if (iso) "已隔离" else "正常", !iso)
                     }
+                }
+                Spacer(Modifier.height(10.dp))
+                Button(
+                    onClick = { vm.triggerLoopTick() },
+                    enabled = !loopTickBusy,
+                    colors = ButtonDefaults.buttonColors(containerColor = AionColors.Primary),
+                    shape = androidx.compose.foundation.shape.RoundedCornerShape(12.dp),
+                ) {
+                    Text(if (loopTickBusy) "闭环巡检中…" else "执行一轮安全闭环巡检（不下单）")
+                }
+                loopTickResult?.let { msg ->
+                    Spacer(Modifier.height(6.dp))
+                    Text(msg, style = MaterialTheme.typography.bodySmall, color = AionColors.Muted)
                 }
             }
         }

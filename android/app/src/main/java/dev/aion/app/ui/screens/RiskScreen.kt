@@ -72,6 +72,9 @@ import dev.aion.app.ui.statusColor
 import dev.aion.app.ui.theme.AionColors
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
@@ -85,6 +88,8 @@ class RiskViewModel(container: AppContainer) : BaseViewModel(container) {
     val system = MutableStateFlow(Loadable<SystemStatusDto>())
     val accountRisk = MutableStateFlow(Loadable<RiskStateDto>())
     val portfolioRisk = MutableStateFlow(Loadable<JsonObject>())
+    val stressBusy = MutableStateFlow(false)
+    val stressMessage = MutableStateFlow<String?>(null)
 
     val controlBusy = MutableStateFlow(false)
     val controlError = MutableStateFlow<String?>(null)
@@ -158,6 +163,46 @@ class RiskViewModel(container: AppContainer) : BaseViewModel(container) {
         policySaved.value = false
     }
 
+    fun runStressTest() {
+        if (stressBusy.value) return
+        stressBusy.value = true
+        stressMessage.value = null
+        viewModelScope.launch {
+            val st = portfolioRisk.value.data?.get("stress_testing") as? JsonObject
+            val scenarios = st?.get("scenarios") as? JsonArray
+            if (st != null && scenarios != null && scenarios.isNotEmpty()) {
+                val worst = (st["worst_scenario"] as? JsonPrimitive)?.contentOrNull ?: "—"
+                val lossUsd = (st["worst_loss_usd"] as? JsonPrimitive)?.contentOrNull ?: "0"
+                val lossPct = (st["worst_loss_pct"] as? JsonPrimitive)?.contentOrNull ?: "0"
+                stressMessage.value = "当前持仓最差情景($worst)：$$lossUsd ($lossPct%)"
+                stressBusy.value = false
+                return@launch
+            }
+            val body = JsonObject(mapOf(
+                "equity_usd" to JsonPrimitive("10000"),
+                "used_margin_usd" to JsonPrimitive("500"),
+                "exposures" to JsonArray(listOf(
+                    JsonObject(mapOf(
+                        "symbol" to JsonPrimitive("BTCUSDT"),
+                        "position_side" to JsonPrimitive("LONG"),
+                        "notional_usd" to JsonPrimitive("1000"),
+                    ))
+                )),
+            ))
+            when (val res = container.repository.portfolioStressTest(body)) {
+                is ApiResult.Success -> {
+                    val lossUsd = (res.data["worst_loss_usd"] as? JsonPrimitive)?.contentOrNull ?: "0"
+                    val lossPct = (res.data["worst_loss_pct"] as? JsonPrimitive)?.contentOrNull ?: "0"
+                    stressMessage.value = "空仓基准模拟($1,000 BTC多头)最差亏损：$$lossUsd ($lossPct%)"
+                }
+                is ApiResult.Failure -> {
+                    stressMessage.value = "压力测试失败：${res.userMessage()}"
+                }
+            }
+            stressBusy.value = false
+        }
+    }
+
     fun clearErrors() {
         controlError.value = null
         policyError.value = null
@@ -175,6 +220,8 @@ fun RiskScreen(container: AppContainer) {
     val systemState by vm.system.collectAsState()
     val accountRisk by vm.accountRisk.collectAsState()
     val portfolioRiskState by vm.portfolioRisk.collectAsState()
+    val stressBusy by vm.stressBusy.collectAsState()
+    val stressMessage by vm.stressMessage.collectAsState()
     val controlBusy by vm.controlBusy.collectAsState()
     val controlError by vm.controlError.collectAsState()
     val policySaving by vm.policySaving.collectAsState()
@@ -258,15 +305,30 @@ fun RiskScreen(container: AppContainer) {
                 SectionHeader(title = "组合级风控（v2.19）", subtitle = "UTC 时间戳对齐 VaR / ES / 相关性")
                 Spacer(Modifier.height(8.dp))
                 val pr = portfolioRiskState.data
-                val varObj = pr?.get("var") as? JsonObject
+                val varObj = (pr?.get("current_var_es") ?: pr?.get("var")) as? JsonObject
                 val corrObj = pr?.get("correlation") as? JsonObject
+                val stressObj = pr?.get("stress_testing") as? JsonObject
                 if (pr != null) {
                     KeyValueRow("95% VaR ($)", (varObj?.get("var_95_usd") as? JsonPrimitive)?.contentOrNull ?: "0")
                     KeyValueRow("95% Expected Shortfall ($)", (varObj?.get("es_95_usd") as? JsonPrimitive)?.contentOrNull ?: "0")
                     KeyValueRow("对齐口径", (varObj?.get("alignment_mode") as? JsonPrimitive)?.contentOrNull ?: "timestamp_intersection")
-                    KeyValueRow("有效独立押注", (corrObj?.get("effective_bets") as? JsonPrimitive)?.contentOrNull ?: "—")
+                    KeyValueRow("有效独立押注", ((corrObj?.get("effective_uncorrelated_bets") ?: corrObj?.get("effective_bets")) as? JsonPrimitive)?.contentOrNull ?: "—")
+                    KeyValueRow("最差压力亏损 ($)", (stressObj?.get("worst_loss_usd") as? JsonPrimitive)?.contentOrNull ?: "0")
                 } else {
                     Text("组合风险快照暂不可用", color = AionColors.Muted)
+                }
+                Spacer(Modifier.height(10.dp))
+                Button(
+                    onClick = { vm.runStressTest() },
+                    enabled = !stressBusy,
+                    colors = ButtonDefaults.buttonColors(containerColor = AionColors.CardHigh),
+                    shape = RoundedCornerShape(12.dp),
+                ) {
+                    Text(if (stressBusy) "压力测试中…" else "运行五情景压力测试", color = AionColors.Text)
+                }
+                stressMessage?.let { msg ->
+                    Spacer(Modifier.height(6.dp))
+                    Text(msg, style = MaterialTheme.typography.bodySmall, color = AionColors.Muted)
                 }
             }
         }
