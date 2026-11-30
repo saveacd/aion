@@ -10,9 +10,9 @@ AION（Autonomous Intelligence & Optimization Network）将多智能体市场分
 
 [AION 官网源码](backend/aion/web/site/) · [Android 客户端文档](android/README.md)
 
-`v2.16.1-dev` 用于按总任务书推进 AION 3.0 并记录验收进度。`main` 用于维护和发布正式版本。 [AION 3.0 总任务书 v2.6](docs/Aion%203%200%20Master%20Task%20Book%20V2%206.md)
+`v2.16.1-dev` 为 AION 3.0 开发与验收分支，`main` 用于维护和发布正式版本。[AION 3.0 总任务书 v2.6](docs/Aion%203%200%20Master%20Task%20Book%20V2%206.md) · [工程交接与架构指南](docs/HANDOFF.md)
 
-本开发分支基于 v2.16.0 基线，已完成 v2.14–v2.21 核心模块、全量后端审查缺陷 `A01–A18`、PHASE 09 自主闭环编排与 Web/官网/Android API 同步（Alembic 迁移头 `d318f9b53c21`）。真实 Binance Testnet 演练、7×24 稳定性与完整 PostgreSQL 16 + Redis 7 / Android 真机验收仍需在对应独立环境完成。 [查看开发进度与验收记录](docs/3.0-progress.md)
+本开发分支基于 v2.16.0 基线，已完成 v2.14–v2.21 核心模块、全量后端审查缺陷 `A01–A18`、PHASE 09 自主闭环编排与 Web/官网/Android API 同步（Alembic 迁移头 `d318f9b53c21`）。真实 Binance Testnet 演练、7×24 稳定性与完整 PostgreSQL 16 + Redis 7 / Android 真机验收仍需在对应独立环境完成。 [查看完整工程交接文档](docs/HANDOFF.md)
 
 ![Python](https://img.shields.io/badge/Python-3.12-3776AB?logo=python&logoColor=white)
 ![FastAPI](https://img.shields.io/badge/FastAPI-0.165-009688?logo=fastapi&logoColor=white)
@@ -282,6 +282,10 @@ gradle assembleDebug
 | `AION_RESEARCH_WORKER_ENABLED` | 是否启动后台研究 worker |
 | `AION_RESEARCH_AUTOSCHEDULE_ENABLED` | 是否启用周期性研究调度 |
 | `AION_REGISTRATION_ENABLED` | 是否开放用户自助注册 |
+| `AION_AUTOPILOT_ENABLED` | 是否启动 Autopilot 自动驾驶后台循环 |
+| `AION_AUTOPILOT_TICK_SECONDS` | Autopilot 巡航检查间隔（秒） |
+| `AION_AUTONOMOUS_LOOP_ENABLED` | 是否启动 AION 3.0 自主研究与治理闭环（默认 `false`） |
+| `AION_AUTONOMOUS_LOOP_INTERVAL_SECONDS` | 3.0 闭环巡检周期（秒，默认 `1800`） |
 
 后台研究调度依赖 Redis 协调。启用自动研究前，应先确认模型调用预算、服务资源和日志监控配置。
 
@@ -325,6 +329,15 @@ alembic heads
 | PAPER 会话 | `/research-lab/paper/sessions` | 查询或创建模拟会话 |
 | PAPER 成交 | `/research-lab/paper/sessions/{session_id}/trades` | 查询模拟交易记录 |
 | 策略比较 | `GET /research-lab/compare` | 查看候选策略比较摘要 |
+| 研究网络 | `GET /agents/research-network` / `POST .../arena` | 查看 6 大异质实验室与触发盲测竞技场 |
+| 研究谱系 | `GET /agents/lineage` | 查询假设—数据集—因子/策略—归因图谱 |
+| 质量多样性 | `GET /factors/qd-archive` | 查询三层去重后的 MAP-Elites 优胜档案 |
+| 数据质量 | `GET /market/quality/{symbol}` | 查询行情延迟、时钟偏差与研究资格评分 |
+| 冠军竞技场 | `GET /research-lab/arena` | 查看 Champion–Challenger 排行与推荐晋级 |
+| 组合风控 | `GET /risk/portfolio` / `POST /risk/stress-test` | 查询组合 VaR/ES 相关性与五情景压力测试 |
+| 交易归因 | `POST /learning/attribution?symbol=...` | 触发交易结果分桶归因与自动再研究立项 |
+| 自主闭环 | `GET /system/autonomous-loop` / `POST .../tick` | 查询 3.0 闭环状态或触发安全巡检（不下单） |
+| 观测与市场 | `GET /system/observability` / `GET /system/venues` | 查询滚动 24h 指标告警与多市场隔离状态 |
 
 调试模式下可访问 `/docs` 查看交互式接口说明。健康与就绪检查位于 `/healthz` 和 `/readyz`，无需加 API 前缀。
 
@@ -350,17 +363,15 @@ gradle assembleDebug
 
 部署验收至少应检查 `/healthz`、`/readyz`、数据库迁移、Redis 连接、认证、研究任务创建与恢复、PAPER 账本隔离和交易安全边界。
 
-## 9. 当前实现边界与已知未完成项
+## 9. 当前实现边界与待外部环境验收项
 
-以下能力仍需开发或在完整运行环境中验收：
+AION 3.0（v2.14–v2.21 与 PHASE 09 自主闭环）的核心引擎、API 与 Web/官网/Android 交互已全部合入 `v2.16.1-dev` 分支，但以下能力与环境验收仍需在对应外部宿主机完成（详见 [`docs/HANDOFF.md`](docs/HANDOFF.md)）：
 
-- 真实订单簿级流动性、排队和成交撮合模型；
-- 完整多策略并行回测调度，以及所有交易环境约束的充分校准；
-- 可配置审批人组、多人会签和更细粒度 RBAC；
-- 基于长期样本外证据的自动策略冠军选择、完整发布/运行监控和自动淘汰闭环；
-- Web 与 Android 所有任务书模块的完整页面覆盖和端到端联调；
-- Docker 生产部署、Android 真机端到端操作、Binance Testnet 签名故障演练和真实资金执行；
-- 生产级指标、告警、成本统计和长期稳定性验证。
+- 真实订单簿级排队撮合模型（当前 PAPER 为基于 K 线、手续费、滑点与量能参与率的确定性估算）；
+- 完整 PostgreSQL 16 + Redis 7 环境下的全量集成 `pytest`（A19）与 `scripts/restore.sh` 实库恢复演练；
+- Binance Testnet 真实网络与签名故障注入演练、真实资金执行前人工审查；
+- 7×24 长期运行内存、Redis 锁与延迟稳定性压测；
+- Android 客户端 `gradle assembleDebug` 编译与真机端到端联调。
 
 当前 PAPER 结果是研究用途的模拟估算，不代表真实成交表现。未完成独立测试与安全审查前，不应将系统用于真实资金自动交易。
 
@@ -421,4 +432,7 @@ cp .env.paper.example .env
 
 ## 14. 文档维护
 
-根目录 README 是项目定位、架构、部署、配置和验收状态的主文档。功能说明直接维护在 README 或对应模块文档中；临时审计记录、阶段性变更日志不长期堆放在仓库根目录。Android 专项说明保留在 `android/README.md`。
+- [`README.md`](README.md)：项目定位、架构、部署、配置与安全边界主文档。
+- [`docs/Aion 3 0 Master Task Book V2 6.md`](docs/Aion%203%200%20Master%20Task%20Book%20V2%206.md)：AION 3.0 核心总工程书（架构规范与验收标准）。
+- [`docs/HANDOFF.md`](docs/HANDOFF.md)：AION 3.0 工程交接、模块索引、已修复缺陷清单与外部验收指南。
+- [`android/README.md`](android/README.md)：Android 客户端构建、配置与页面说明。
