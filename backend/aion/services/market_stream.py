@@ -177,13 +177,18 @@ def recent_market_events(symbol: str) -> dict[str, dict[str, Any]]:
     }
 
 
-async def _consume(symbols: set[str]) -> None:
+async def _consume(symbols: set[str], session_factory: async_sessionmaker[AsyncSession] | None = None) -> None:
     async with asyncio.TaskGroup() as group:
-        group.create_task(_consume_route(symbols, "market", ("ticker", "aggTrade", "forceOrder")))
-        group.create_task(_consume_route(symbols, "public", ("depth10@500ms",)))
+        group.create_task(_consume_route(symbols, "market", ("ticker", "aggTrade", "forceOrder"), session_factory))
+        group.create_task(_consume_route(symbols, "public", ("depth10@500ms",), None))
 
 
-async def _consume_route(symbols: set[str], route: str, topics: tuple[str, ...]) -> None:
+async def _consume_route(
+    symbols: set[str],
+    route: str,
+    topics: tuple[str, ...],
+    session_factory: async_sessionmaker[AsyncSession] | None = None,
+) -> None:
     from websockets.asyncio.client import connect
 
     streams = "/".join(f"{symbol.lower()}@{topic}" for symbol in sorted(symbols) for topic in topics)
@@ -192,7 +197,17 @@ async def _consume_route(symbols: set[str], route: str, topics: tuple[str, ...])
         async for raw in ws:
             try:
                 payload = json.loads(raw)
-                process_market_event(payload.get("data") or payload)
+                event_data = payload.get("data") or payload
+                process_market_event(event_data)
+                if session_factory is not None and isinstance(event_data, dict) and event_data.get("e") == "forceOrder":
+                    from aion.services.market_ingest import archive_stream_liquidation
+
+                    try:
+                        async with session_factory() as db:
+                            await archive_stream_liquidation(db, event_data)
+                            await db.commit()
+                    except Exception:  # noqa: BLE001 - archiving must never kill the live WS feed
+                        logger.debug("stream liquidation archive skipped", exc_info=True)
             except (ValueError, TypeError, KeyError, AttributeError, IndexError, OverflowError):
                 continue
     raise ConnectionError(f"Binance {route} market stream closed")
@@ -300,7 +315,7 @@ async def _ws_forever(
             continue
         try:
             logger.info("live ticker stream subscribing %s symbol(s)", len(symbols))
-            consume = asyncio.create_task(_consume(symbols))
+            consume = asyncio.create_task(_consume(symbols, session_factory))
             refresh = asyncio.create_task(_refresh_symbols(session_factory, base, symbols))
             done, pending = await asyncio.wait(
                 {consume, refresh}, return_when=asyncio.FIRST_COMPLETED

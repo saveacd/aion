@@ -57,6 +57,7 @@ class FactorFormula(StrEnum):
     OPEN_INTEREST_DELTA = "OPEN_INTEREST_DELTA"
     LONG_SHORT_CROWDING = "LONG_SHORT_CROWDING"
     LIQUIDATION_IMBALANCE = "LIQUIDATION_IMBALANCE"
+    CROSS_ASSET_SPREAD = "CROSS_ASSET_SPREAD"
 
 
 FORMULA_CATALOG: dict[FactorFormula, str] = {
@@ -77,6 +78,7 @@ FORMULA_CATALOG: dict[FactorFormula, str] = {
     FactorFormula.OPEN_INTEREST_DELTA: "未平仓合约滚动相对变化率（识别增仓驱动与减仓衰竭）",
     FactorFormula.LONG_SHORT_CROWDING: "多空账户比偏离度的滚动标准化拥挤指标",
     FactorFormula.LIQUIDATION_IMBALANCE: "强平多空净额失衡与长影线流动性扫损信号",
+    FactorFormula.CROSS_ASSET_SPREAD: "跨品种相对收益背离（主资产相对对照基准的领先滞后动量差）",
 }
 
 
@@ -93,6 +95,7 @@ _FIELD_ALIASES = {
     "open_interest": ("open_interest", "oi"),
     "long_short_ratio": ("long_short_ratio", "ls_ratio"),
     "liquidation_imbalance": ("liquidation_imbalance", "liq_imb"),
+    "peer_close": ("peer_close", "benchmark_close"),
 }
 
 
@@ -357,6 +360,22 @@ def compute_series(
             return _zscore_series(filled, lookback)
         rsi = _rsi_series(closes, lookback)
         return [None if v is None else (v - 50.0) / 25.0 for v in rsi]
+    if formula is FactorFormula.CROSS_ASSET_SPREAD:
+        peer = _opt_values(candles, "peer_close")
+        out = []
+        for i in range(n):
+            if i < lookback or closes[i - lookback] <= 0:
+                out.append(None)
+                continue
+            own_ret = closes[i] / closes[i - lookback] - 1.0
+            if peer[i] is not None and peer[i - lookback] is not None and peer[i - lookback] > 0:
+                peer_ret = peer[i] / peer[i - lookback] - 1.0
+                out.append(own_ret - peer_ret)
+            else:
+                half = max(1, lookback // 2)
+                short_ret = closes[i] / closes[i - half] - 1.0 if closes[i - half] > 0 else 0.0
+                out.append(own_ret - short_ret)
+        return out
     if formula is FactorFormula.LIQUIDATION_IMBALANCE:
         liq = _opt_values(candles, "liquidation_imbalance")
         opens = _values(candles, "open")

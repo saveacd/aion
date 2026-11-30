@@ -21,6 +21,7 @@ MICROSTRUCTURE_LEAVES = (
     "OPEN_INTEREST_DELTA",
     "LONG_SHORT_CROWDING",
     "LIQUIDATION_IMBALANCE",
+    "CROSS_ASSET_SPREAD",
 )
 EXTENDED_LEAVES = LEAVES + MICROSTRUCTURE_LEAVES + (
     "VOLATILITY_RATIO",
@@ -390,15 +391,15 @@ def discover_extended(
         net_ret = float(holdout_metrics.get("net_return_per_interval") or 0.0)
         row["qd_admission"] = (
             qd.try_insert(
-                expression=row["expression"],
-                economic_mechanism=row["economic_mechanism"],
-                primary_regime=dominant_regime,
-                horizon_bars=horizon,
-                quality_score=oos_ic,
-                novelty_score=float(row.get("novelty_score") or 0.5),
-                rank_ic=float(holdout_metrics.get("rank_ic") or 0.0),
-                net_return=net_ret,
-                metadata={"direction": row["direction"], "passed_holdout": bool(holdout_metrics["passed"])},
+            expression=row["expression"],
+            economic_mechanism=row["economic_mechanism"],
+            primary_regime=dominant_regime,
+            horizon_bars=horizon,
+            quality_score=oos_ic,
+            novelty_score=float(row.get("novelty_score") or 0.5),
+            rank_ic=float(holdout_metrics.get("rank_ic") or 0.0),
+            net_return=net_ret,
+            metadata={"direction": row["direction"], "passed_holdout": bool(holdout_metrics["passed"])},
             )
             if holdout_metrics["passed"]
             else {"admitted": False, "reason": "HOLDOUT_VALIDATION_FAILED"}
