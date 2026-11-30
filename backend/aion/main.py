@@ -187,6 +187,22 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             stream_task = asyncio.create_task(
                 stream_forever(get_sessionmaker(), list(settings.default_symbols))
             )
+        autonomous_loop_task: asyncio.Task[None] | None = None
+        if os.environ.get("AION_AUTONOMOUS_LOOP_ENABLED", "false").lower() not in (
+            "false",
+            "0",
+            "off",
+        ):
+            from aion.services.autonomous_loop import run_forever as autonomous_loop_forever
+
+            loop_interval = int(os.environ.get("AION_AUTONOMOUS_LOOP_INTERVAL_SECONDS", "1800"))
+            autonomous_loop_task = asyncio.create_task(
+                autonomous_loop_forever(
+                    get_sessionmaker(),
+                    settings,
+                    interval_seconds=loop_interval,
+                )
+            )
         logger.info("AION backend started (env=%s)", settings.environment.value)
         try:
             yield
@@ -199,6 +215,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 reconcile_task,
                 user_stream_task,
                 stream_task,
+                autonomous_loop_task,
             ):
                 if task is not None:
                     task.cancel()

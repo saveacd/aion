@@ -396,3 +396,61 @@ async def post_allocate_strategy_budgets(
     )
     await db.commit()
     return result
+
+
+
+class AutonomousLoopTickRequest(AionModel):
+    symbol: str = Field(default="BTCUSDT", min_length=3, max_length=32, pattern=r"^[A-Za-z0-9]{3,32}$")
+    interval: str = Field(default="15m", pattern=r"^(1m|3m|5m|15m|30m|1h|2h|4h|6h|8h|12h|1d|3d|1w)$")
+    horizon_bars: int = Field(default=4, ge=1, le=64)
+    venue_id: str = Field(default="binance_usdm", min_length=1, max_length=48)
+    run_arena: bool = True
+    run_attribution: bool = True
+
+
+@router.get("/autonomous-loop")
+async def get_autonomous_loop_status(
+    settings: SettingsDep,
+    db: DbSession,
+    user: CurrentUser,
+    symbol: str = "BTCUSDT",
+    interval: str = "15m",
+    venue_id: str = "binance_usdm",
+) -> dict[str, Any]:
+    """Read-only v3.0 six-stage autonomous closed-loop readiness snapshot (PHASE 09)."""
+    from aion.services.autonomous_loop import assess_closed_loop_readiness
+
+    return await assess_closed_loop_readiness(
+        db,
+        settings=settings,
+        user_id=user.id,
+        symbol=symbol,
+        interval=interval,
+        venue_id=venue_id,
+    )
+
+
+@router.post("/autonomous-loop/tick")
+async def post_autonomous_loop_tick(
+    payload: AutonomousLoopTickRequest,
+    settings: SettingsDep,
+    db: DbSession,
+    user: CurrentUser,
+) -> dict[str, Any]:
+    """Run one bounded v3.0 research-governance-attribution closed-loop tick (PHASE 09).
+
+    Never places live orders or bypasses RiskEngine.
+    """
+    from aion.services.autonomous_loop import run_autonomous_closed_loop_tick
+
+    return await run_autonomous_closed_loop_tick(
+        db,
+        settings=settings,
+        user_id=user.id,
+        symbol=payload.symbol,
+        interval=payload.interval,
+        horizon_bars=payload.horizon_bars,
+        venue_id=payload.venue_id,
+        run_arena=payload.run_arena,
+        run_attribution=payload.run_attribution,
+    )
