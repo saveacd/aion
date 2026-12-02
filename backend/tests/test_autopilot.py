@@ -1255,3 +1255,60 @@ async def test_paper_entry_requires_current_matching_decision_and_serializes_ret
     async with get_sessionmaker()() as db:
         assert len((await db.scalars(select(PaperPosition))).all()) == 1
         assert len((await db.scalars(select(Fill))).all()) == 1
+
+
+async def test_attribution_persists_execution_modes_and_filters_before_recent_limit(client, trader_user, login):
+    from aion.models import LivePosition
+    from aion.services.live_trading import _record_live_close
+
+    now = utcnow()
+    async with get_sessionmaker()() as db:
+        for mode in ("TESTNET", "MAINNET"):
+            position = LivePosition(
+                user_id=trader_user.id, mode=mode, symbol="BTCUSDT", position_side="LONG",
+                quantity=1, entry_price=100, opened_at=now - dt.timedelta(hours=1),
+            )
+            db.add(position)
+            await db.flush()
+            await _record_live_close(db, position, reason="TP", exit_price=D(102), realized=None, exit_fee=D("0.1"))
+        for idx in range(204):
+            unknown = idx < 3
+            db.add(TradeOutcome(
+                user_id=trader_user.id, mode="UNKNOWN" if unknown else "PAPER",
+                symbol="ETHUSDT" if unknown else "BTCUSDT", position_side="LONG",
+                quantity=1, entry_price=10, exit_price=9, pnl_usd=-1, fee_usd=0, exit_reason="SL",
+                opened_at=now, closed_at=now + dt.timedelta(minutes=1, seconds=idx),
+            ))
+        await db.commit()
+    headers = await login("trader", "Aion-Trader-Passw0rd!")
+    for mode in ("TESTNET", "MAINNET", "UNKNOWN"):
+        res = await client.post("/api/v1/learning/attribution", params={"mode": mode}, headers=headers)
+        assert res.status_code == 200, res.text
+        data = res.json()
+        assert data["mode_counts"] == {mode: 3 if mode == "UNKNOWN" else 1}
+        assert data["buckets"][0]["mode"] == mode
+        assert data["spawned_task_ids"] == []
+
+    # Exercise the real migration using old rows with no mode column. Only the
+    # two recorded exchange-position closes have corroborating historical data.
+    from pathlib import Path
+
+    from alembic.config import Config
+    from alembic.migration import MigrationContext
+    from alembic.operations import Operations
+    from alembic.script import ScriptDirectory
+    from sqlalchemy import func
+
+    config = Config()
+    config.set_main_option("script_location", str(Path(__file__).parents[1] / "alembic"))
+    migration = ScriptDirectory.from_config(config).get_revision("f320e4890b32").module
+
+    def migrate(connection):
+        with Operations.context(MigrationContext.configure(connection)):
+            migration.downgrade()
+            migration.upgrade()
+
+    async with get_sessionmaker()() as db:
+        await (await db.connection()).run_sync(migrate)
+        counts = await db.execute(select(TradeOutcome.mode, func.count()).group_by(TradeOutcome.mode))
+        assert dict(counts.all()) == {"TESTNET": 1, "MAINNET": 1, "UNKNOWN": 204}

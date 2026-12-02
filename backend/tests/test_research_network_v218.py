@@ -128,6 +128,7 @@ async def test_blind_arena_lineage_graph_and_attribution_spawns_research(client,
         for k in range(4):
             db.add(
                 TradeOutcome(
+                    mode="PAPER",
                     user_id=admin_user.id,
                     symbol="BTCUSDT",
                     position_side="LONG",

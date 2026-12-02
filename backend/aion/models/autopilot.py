@@ -144,9 +144,10 @@ class LivePosition(OwnedMixin, UUIDPrimaryKey, CreatedAt, Base):
 
 
 class TradeOutcome(OwnedMixin, UUIDPrimaryKey, CreatedAt, Base):
-    """One closed trade, written by the paper broker. The learning input."""
+    """A closed trade and its originating execution mode."""
 
     __tablename__ = "trade_outcomes"
+    mode: Mapped[str] = mapped_column(String(16), nullable=False, default="UNKNOWN", server_default="UNKNOWN")
     __table_args__ = (Index("ix_trade_outcomes_user_closed", "user_id", "closed_at"),)
 
     intent_id: Mapped[uuid.UUID | None] = mapped_column(

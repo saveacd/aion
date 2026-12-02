@@ -1377,6 +1377,10 @@ async function loadResearchLab() {
       <div class="card"><h3>Champion–Challenger 竞技场（v2.17）</h3><div id="rl-cc-arena" class="stack">加载中…</div></div>
     </div>
     <div class="notice">安全边界：候选策略不会自动发布或创建主网订单；正式策略仍需经过回测、PAPER 观察和人工审批。</div>`;
+  await refreshResearchLabData();
+}
+async function refreshResearchLabData() {
+  const sym = encodeURIComponent(($("rl-symbol")?.value || "BTCUSDT").trim().toUpperCase());
   try {
     const [tasks, candidates, sessions, comparison, netTopo, lineage, qdRes, ccArena, dqCard] = await Promise.all([
       api("/factors/research/tasks"), api("/research-lab/candidates"),
@@ -1384,8 +1388,8 @@ async function loadResearchLab() {
       api("/agents/research-network").catch(() => null),
       api("/agents/lineage?limit=30").catch(() => null),
       api("/factors/qd-archive").catch(() => null),
-      api("/research-lab/arena?symbol=BTCUSDT").catch(() => null),
-      api("/market/quality/BTCUSDT").catch(() => null),
+      api("/research-lab/arena?symbol=" + sym).catch(() => null),
+      api("/market/quality/" + sym).catch(() => null),
     ]);
     const paperTrades = (await Promise.all(sessions.slice(0, 5).map(async session => {
       try { return await api(`/research-lab/paper/sessions/${session.id}/trades`); }
@@ -1411,7 +1415,7 @@ async function loadResearchLab() {
     $("rl-network").innerHTML = netTopo?.laboratories?.length ? netTopo.laboratories.map(l => `<div class="list-row"><b>${esc(l.title)}</b><small>${esc(l.economic_mechanism)} · 算子 ${esc((l.allowed_operators || []).join("/"))}</small></div>`).join("") : "研究网络暂不可用";
     const dqOk = Boolean(dqCard?.research_eligible ?? dqCard?.eligible);
     const dqDelay = dqCard?.staleness_seconds ?? dqCard?.snapshot_staleness_seconds;
-    $("rl-lineage").innerHTML = `${dqCard ? `<div class="list-row"><b>BTCUSDT 数据质量评分：${esc(dqCard.grade || "N/A")}</b><small>可用:${dqOk ? "是" : "否"} · 时钟偏差:${esc(dqCard.clock_skew?.severity || "UNVERIFIED")} · 延迟:${dqDelay == null ? "—" : n(dqDelay, 1) + "s"}</small></div>` : ""}${lineage ? `<div class="list-row"><b>谱系图谱：${Number(lineage.node_count || 0)} 节点 / ${Number(lineage.edge_count || 0)} 条边</b><small>${Object.entries(lineage.counts_by_type || {}).map(([k, v]) => esc(k) + ":" + v).join(" · ") || "暂无记录"}</small></div>` : "暂无谱系记录"}`;
+    $("rl-lineage").innerHTML = `${dqCard ? `<div class="list-row"><b>${esc(dqCard.symbol || decodeURIComponent(sym))} 数据质量评分：${esc(dqCard.grade || "N/A")}</b><small>可用:${dqOk ? "是" : "否"} · 时钟偏差:${esc(dqCard.clock_skew?.severity || "UNVERIFIED")} · 延迟:${dqDelay == null ? "—" : n(dqDelay, 1) + "s"}</small></div>` : ""}${lineage ? `<div class="list-row"><b>谱系图谱：${Number(lineage.node_count || 0)} 节点 / ${Number(lineage.edge_count || 0)} 条边</b><small>${Object.entries(lineage.counts_by_type || {}).map(([k, v]) => esc(k) + ":" + v).join(" · ") || "暂无记录"}</small></div>` : "暂无谱系记录"}`;
     const qdItems = qdRes?.elites || qdRes?.items || qdRes?.entries || [];
     $("rl-qd").innerHTML = qdItems.length ? qdItems.slice(0, 8).map(e => `<div class="list-row"><b>${esc(e.economic_mechanism)} · ${esc(e.primary_regime)}</b><small>Rank IC ${n(e.rank_ic, 4)} · 净收益 ${pct(Number(e.net_return || 0) * 100, 3)} · 周期 ${esc(e.horizon_bucket)}</small></div>`).join("") : "暂无通过严格裁判的 QD 优胜因子";
     const ccChallengers = ccArena?.leaderboard || ccArena?.challengers || [];
@@ -1522,7 +1526,7 @@ async function runBlindArenaCycleUi() {
     const sym = ($("rl-symbol")?.value || "BTCUSDT").trim().toUpperCase();
     const res = await api("/agents/research-network/arena", {method:"POST", body:JSON.stringify({symbol:sym, interval:$("rl-interval")?.value || "15m", horizon_bars:Number($("rl-horizon")?.value || 4)})});
     if (out) out.textContent = `盲测状态：${res.status} · 提交 ${(res.submissions || []).length} 项`;
-    loadResearchLab();
+    await refreshResearchLabData();
   } catch (e) { if (out) out.textContent = "失败：" + e.message; }
 }
 async function runTradeAttributionUi() {
@@ -1531,8 +1535,9 @@ async function runTradeAttributionUi() {
   try {
     const sym = ($("rl-symbol")?.value || "BTCUSDT").trim().toUpperCase();
     const res = await api("/learning/attribution?symbol=" + encodeURIComponent(sym), {method:"POST"});
-    if (out) out.textContent = `已分析 ${res.evaluated_outcomes || 0} 笔成交 · 新立项 ${(res.spawned_task_ids || []).length} 个研究任务`;
-    loadResearchLab();
+    const counts = Object.entries(res.mode_counts || {}).map(([mode, count]) => `${mode} ${count} 笔`).join("、");
+    if (out) out.textContent = `已分析 ${res.evaluated_outcomes || 0} 笔成交 · 新立项 ${(res.spawned_task_ids || []).length} 个研究任务${counts ? " · " + counts : ""}`;
+    await refreshResearchLabData();
   } catch (e) { if (out) out.textContent = "失败：" + e.message; }
 }
 

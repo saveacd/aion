@@ -5,7 +5,7 @@ from __future__ import annotations
 import datetime as dt
 import uuid
 from decimal import Decimal
-from typing import Any
+from typing import Any, Literal
 
 from fastapi import APIRouter, Query
 from pydantic import Field
@@ -89,11 +89,12 @@ async def trigger_trade_attribution(
     user: CurrentUser,
     db: DbSession,
     symbol: str | None = Query(default=None, max_length=32),
+    mode: Literal["PAPER", "TESTNET", "MAINNET", "UNKNOWN"] | None = None,
 ) -> dict[str, Any]:
     """Run quantitative trade attribution and spawn re-research tasks on decayed regimes."""
     from aion.services.learning import attribute_outcomes_and_spawn_research
 
-    return await attribute_outcomes_and_spawn_research(db, user_id=user.id, symbol=symbol)
+    return await attribute_outcomes_and_spawn_research(db, user_id=user.id, symbol=symbol, mode=mode)
 
 
 __all__ = ["router"]

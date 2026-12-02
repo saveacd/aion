@@ -372,6 +372,7 @@ class PaperBroker:
         holding = D(str((now - position.opened_at).total_seconds() / 60))
 
         outcome = TradeOutcome(
+            mode="PAPER",
             user_id=position.user_id,
             intent_id=position.intent_id,
             run_id=intent.run_id if intent else None,

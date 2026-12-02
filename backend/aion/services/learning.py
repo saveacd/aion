@@ -398,16 +398,11 @@ async def attribute_outcomes_and_spawn_research(
     stmt = select(TradeOutcome).where(TradeOutcome.user_id == user_id)
     if symbol:
         stmt = stmt.where(TradeOutcome.symbol == symbol.upper())
-    rows = (await db.execute(stmt.order_by(TradeOutcome.closed_at.desc()).limit(200))).scalars().all()
-
-    def _outcome_mode(o: Any) -> str:
-        raw = getattr(o, "mode", None) or getattr(o, "execution_mode", None)
-        if raw:
-            return str(raw).upper()
-        # Distinguish live vs paper outcomes when position_id vs live_position_id is present.
-        if getattr(o, "live_position_id", None) is not None:
-            return "LIVE"
-        return "PAPER"
+    if mode:
+        stmt = stmt.where(TradeOutcome.mode == mode.upper())
+    rows = (await db.execute(
+        stmt.order_by(TradeOutcome.closed_at.desc(), TradeOutcome.id.desc()).limit(200)
+    )).scalars().all()
 
     def _outcome_strategy_ref(o: Any) -> str:
         ver = getattr(o, "strategy_version_id", None)
@@ -418,12 +413,9 @@ async def attribute_outcomes_and_spawn_research(
             return f"strat:{sid}"
         return "unassigned"
 
-    mode_filter = mode.upper() if mode else None
     buckets: dict[tuple[str, str, str, str], dict[str, Any]] = {}
     for o in rows:
-        o_mode = _outcome_mode(o)
-        if mode_filter and o_mode != mode_filter:
-            continue
+        o_mode = o.mode
         s_ref = _outcome_strategy_ref(o)
         sym = o.symbol.upper()
         reg = str(o.regime or "UNKNOWN").upper()
@@ -455,15 +447,17 @@ async def attribute_outcomes_and_spawn_research(
             b["r_sum"] += float(o.r_multiple)
             b["r_count"] += 1
 
+    mode_counts: dict[str, int] = {}
     attribution_items: list[dict[str, Any]] = []
     spawned_tasks: list[str] = []
 
     for (o_mode, s_ref, sym, reg), b in sorted(buckets.items()):
         trades_n = b["trades"]
+        mode_counts[o_mode] = mode_counts.get(o_mode, 0) + trades_n
         avg_r = (b["r_sum"] / b["r_count"]) if b["r_count"] > 0 else 0.0
         win_rate_val = b["wins"] / trades_n if trades_n > 0 else 0.0
         stop_out_rate = b["stop_outs"] / trades_n if trades_n > 0 else 0.0
-        degraded = trades_n >= min_regime_samples and (b["pnl_usd"] < 0 or avg_r < 0.0)
+        degraded = o_mode != "UNKNOWN" and trades_n >= min_regime_samples and (b["pnl_usd"] < 0 or avg_r < 0.0)
         # Evidence-batch fingerprint prevents cross-day duplicate re-enqueueing (A16).
         evidence_hash = hashlib.sha256(
             "|".join(sorted(b["outcome_ids"])).encode("utf-8")
@@ -571,6 +565,7 @@ async def attribute_outcomes_and_spawn_research(
         await db.commit()
     return {
         "evaluated_outcomes": len(rows),
+        "mode_counts": mode_counts,
         "buckets": attribution_items,
         "spawned_task_ids": spawned_tasks,
     }

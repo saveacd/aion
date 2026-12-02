@@ -238,7 +238,11 @@ fun ResearchLabScreen(container: AppContainer) {
                                         val res = container.api.api().triggerTradeAttribution(symbol)
                                         val evaluated = (res["evaluated_outcomes"] as? JsonPrimitive)?.contentOrNull ?: "0"
                                         val spawned = (res["spawned_task_ids"] as? JsonArray)?.size ?: 0
-                                        actionMessage = "归因完成：评估 $evaluated 笔 · 新立项 $spawned 个任务"
+                                        val counts = (res["mode_counts"] as? JsonObject)?.entries?.joinToString("、") { (mode, value) ->
+                                            "$mode ${(value as? JsonPrimitive)?.contentOrNull ?: "—"} 笔"
+                                        }.orEmpty()
+                                        actionMessage = listOf("已评估 $evaluated 笔", "新立项 $spawned 个任务", counts)
+                                            .filter { it.isNotEmpty() }.joinToString(" · ")
                                         refresh()
                                     } catch (e: Exception) {
                                         actionMessage = "归因失败：${e.message ?: "请求异常"}"
