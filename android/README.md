@@ -1,6 +1,6 @@
 # AION Android 客户端
 
-AION Android **v3.0.0-rc**（分支 `v2.16.1-dev`）使用 **Kotlin、Jetpack Compose 和 Material 3**。项目架构和后端部署说明见根目录 [`README.md`](../README.md) 与 [`docs/HANDOFF.md`](../docs/HANDOFF.md)。
+AION Android **v2.16.1.dev0**（3.0 集成开发分支 `v2.16.1-dev`）使用 **Kotlin、Jetpack Compose 和 Material 3**。项目架构和后端部署说明见根目录 [`README.md`](../README.md) 与 [`docs/HANDOFF.md`](../docs/HANDOFF.md)。
 
 ## 环境要求
 

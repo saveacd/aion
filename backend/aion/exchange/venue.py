@@ -9,13 +9,15 @@ research, strategy, or risk modules.
 
 from __future__ import annotations
 
-import datetime as dt
 import json
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from decimal import ROUND_DOWN, Decimal
 from enum import StrEnum
 from typing import Any, Protocol
+
+from sqlalchemy import select
+from sqlalchemy.dialects.postgresql import insert as pg_insert
 
 from aion.exchange.symbols import SymbolRules
 
@@ -192,11 +194,18 @@ def _isolation_key(venue_id: str) -> str:
     return f"{_VENUE_ISOLATION_PREFIX}{venue_id.strip().lower()}"
 
 
-def _parse_isolation_row(venue_id: str, raw: str | None) -> VenueHealthState:
-    if not raw:
+def _parse_isolation_row(venue_id: str, raw: object) -> VenueHealthState:
+    if raw is None:
         return VenueHealthState(venue_id)
     try:
-        data = json.loads(raw)
+        data = json.loads(raw) if isinstance(raw, str) else raw
+        if (
+            not isinstance(data, dict)
+            or not isinstance(data.get("isolated"), bool)
+            or type(data.get("consecutive_errors")) is not int
+            or data["consecutive_errors"] < 0
+        ):
+            raise ValueError("Invalid isolation state")
         return VenueHealthState(
             venue_id=venue_id,
             isolated=bool(data.get("isolated", False)),
@@ -235,26 +244,34 @@ async def load_all_venue_isolation_states(db: Any) -> dict[str, VenueHealthState
     return states
 
 
-async def save_venue_isolation_state(db: Any, state: VenueHealthState) -> VenueHealthState:
+async def _lock_setting(db: Any, key: str, default: dict) -> Any:
     from aion.models.auth import SystemSetting
 
-    key = _isolation_key(state.venue_id)
-    payload = json.dumps(
-        {
-            "venue_id": state.venue_id,
-            "isolated": bool(state.isolated),
-            "reason": state.reason,
-            "consecutive_errors": int(state.consecutive_errors),
-            "updated_at": dt.datetime.now(dt.UTC).isoformat(),
-        },
-        separators=(",", ":"),
+    await db.execute(
+        pg_insert(SystemSetting).values(key=key, value=default).on_conflict_do_nothing(
+            index_elements=[SystemSetting.key]
+        )
     )
-    row = await db.get(SystemSetting, key)
-    if row is None:
-        row = SystemSetting(key=key, value=payload, is_secret=False)
-        db.add(row)
-    else:
-        row.value = payload
+    return (
+        await db.execute(
+            select(SystemSetting).where(SystemSetting.key == key).with_for_update()
+        )
+    ).scalar_one()
+
+
+def _isolation_payload(state: VenueHealthState) -> dict[str, Any]:
+    return {
+        "venue_id": state.venue_id,
+        "isolated": state.isolated,
+        "reason": state.reason,
+        "consecutive_errors": state.consecutive_errors,
+    }
+
+
+async def save_venue_isolation_state(db: Any, state: VenueHealthState) -> VenueHealthState:
+    payload = _isolation_payload(state)
+    row = await _lock_setting(db, _isolation_key(state.venue_id), payload)
+    row.value = payload
     await db.flush()
     return state
 
@@ -267,7 +284,8 @@ async def set_shared_venue_isolation(
     reason: str | None = None,
     error_threshold: int = 3,
 ) -> VenueHealthState:
-    state = await load_venue_isolation_state(db, venue_id)
+    row = await _lock_setting(db, _isolation_key(venue_id), _isolation_payload(VenueHealthState(venue_id)))
+    state = _parse_isolation_row(venue_id, row.value)
     if isolated:
         state.consecutive_errors = max(state.consecutive_errors + 1, error_threshold)
         state.isolated = True
@@ -276,7 +294,9 @@ async def set_shared_venue_isolation(
         state.consecutive_errors = 0
         state.isolated = False
         state.reason = None
-    return await save_venue_isolation_state(db, state)
+    row.value = _isolation_payload(state)
+    await db.flush()
+    return state
 
 
 async def can_open_new_risk_shared(db: Any, venue_id: str = "binance_usdm") -> tuple[bool, str | None]:
@@ -319,6 +339,7 @@ def allocate_multi_strategy_budgets(
     account_daily_loss_limit_usd: Decimal,
     venue_registry: MarketRiskIsolationRegistry | None = None,
     existing_reserved_exposure_usd: Decimal = D("0"),
+    existing_reserved_daily_loss_usd: Decimal = D("0"),
 ) -> dict[str, Any]:
     """Partition account exposure & loss budgets across parallel strategies with
     STRICT conservation (A06):
@@ -336,7 +357,7 @@ def allocate_multi_strategy_budgets(
     )
     available_daily_loss = max(
         D("0"),
-        account_daily_loss_limit_usd.quantize(D("0.01"), rounding=ROUND_DOWN),
+        (account_daily_loss_limit_usd - existing_reserved_daily_loss_usd).quantize(D("0.01"), rounding=ROUND_DOWN),
     )
 
     id_counts: dict[str, int] = {}
@@ -451,27 +472,21 @@ async def reserve_strategy_budgets(
     account_max_exposure_usd: Decimal,
     account_daily_loss_limit_usd: Decimal,
     user_scope: str = "global",
+    outside_reserved_exposure_usd: Decimal = D("0"),
 ) -> dict[str, Any]:
     """Atomically reserve strategy budgets in a DB-backed ledger under row lock (A06)."""
-    from sqlalchemy import select
-
-    from aion.models.auth import SystemSetting
-
     ledger_key = f"{_BUDGET_LEDGER_KEY}.{user_scope}"
-    row = await db.scalar(
-        select(SystemSetting).where(SystemSetting.key == ledger_key).with_for_update()
-    )
-    ledger: dict[str, dict[str, str]] = {}
-    if row is not None and row.value:
-        try:
-            ledger = json.loads(row.value)
-        except (ValueError, TypeError):
-            ledger = {}
+    row = await _lock_setting(db, ledger_key, {})
+    ledger = _read_budget_ledger(row.value)
 
-    # Existing reservations excluding keys being re-requested in this call
     req_keys = {allocation_key(r.strategy_id, r.venue_id, r.symbol) for r in requests}
+    ledger = {key: value for key, value in ledger.items() if key not in req_keys}
     existing_reserved = sum(
-        (D(str(v.get("granted_exposure_usd", "0"))) for k, v in ledger.items() if k not in req_keys),
+        (D(entry["granted_exposure_usd"]) for entry in ledger.values()),
+        outside_reserved_exposure_usd,
+    )
+    existing_daily_loss = sum(
+        (D(entry["daily_loss_budget_usd"]) for entry in ledger.values()),
         D("0"),
     )
 
@@ -485,6 +500,7 @@ async def reserve_strategy_budgets(
         account_daily_loss_limit_usd=account_daily_loss_limit_usd,
         venue_registry=registry,
         existing_reserved_exposure_usd=existing_reserved,
+        existing_reserved_daily_loss_usd=existing_daily_loss,
     )
 
     for key, alloc in result["allocations_by_market"].items():
@@ -493,14 +509,26 @@ async def reserve_strategy_budgets(
         else:
             ledger.pop(key, None)
 
-    payload = json.dumps(ledger, separators=(",", ":"))
-    if row is None:
-        db.add(SystemSetting(key=ledger_key, value=payload, is_secret=False))
-    else:
-        row.value = payload
+    row.value = ledger
     await db.flush()
     result["persisted_reservations"] = ledger
     return result
+
+
+def _read_budget_ledger(raw: object) -> dict[str, dict[str, str]]:
+    from decimal import InvalidOperation
+
+    data = json.loads(raw) if isinstance(raw, str) else raw
+    if not isinstance(data, dict):
+        raise ValueError("Invalid venue budget ledger")
+    for entry in data.values():
+        try:
+            values = [D(entry[key]) for key in ("granted_exposure_usd", "daily_loss_budget_usd")]
+        except (TypeError, KeyError, InvalidOperation) as exc:
+            raise ValueError("Invalid venue budget reservation") from exc
+        if any(not value.is_finite() or value < 0 for value in values):
+            raise ValueError("Invalid venue budget amount")
+    return data
 
 
 async def release_strategy_budget(
@@ -512,8 +540,6 @@ async def release_strategy_budget(
     user_scope: str = "global",
 ) -> bool:
     """Release a reserved budget entry on failure or strategy shutdown (A06)."""
-    from sqlalchemy import select
-
     from aion.models.auth import SystemSetting
 
     ledger_key = f"{_BUDGET_LEDGER_KEY}.{user_scope}"
@@ -522,14 +548,11 @@ async def release_strategy_budget(
     )
     if row is None or not row.value:
         return False
-    try:
-        ledger = json.loads(row.value)
-    except (ValueError, TypeError):
-        return False
+    ledger = _read_budget_ledger(row.value)
     key = allocation_key(strategy_id, venue_id, symbol)
     removed = ledger.pop(key, None) is not None
     if removed:
-        row.value = json.dumps(ledger, separators=(",", ":"))
+        row.value = {**ledger}
         await db.flush()
     return removed
 

@@ -88,8 +88,8 @@ async def freeze_research_dataset(db: AsyncSession, symbol: str, interval: str, 
         ).order_by(MarketOrderBookSnapshot.captured_at))).all()
         for ob in ob_rows:
             bk = _bar_key(ob.captured_at)
-            if bk is not None and ob.imbalance is not None:
-                microstructure_by_bar.setdefault(bk, {})["orderbook_imbalance"] = str(ob.imbalance)
+            if bk is not None and ob.imbalance_ratio is not None:
+                microstructure_by_bar.setdefault(bk, {})["orderbook_imbalance"] = str(ob.imbalance_ratio)
 
         ls_rows = (await db.scalars(select(MarketLongShortRatio).where(
             MarketLongShortRatio.symbol == symbol,
@@ -112,8 +112,8 @@ async def freeze_research_dataset(db: AsyncSession, symbol: str, interval: str, 
             bk = _bar_key(tr.traded_at)
             if bk is None:
                 continue
-            notional = D(tr.quote_qty) if getattr(tr, "quote_qty", None) is not None else D(tr.price) * D(tr.quantity)
-            if getattr(tr, "is_buyer_maker", False):
+            notional = D(tr.quote_quantity)
+            if tr.is_buyer_maker:
                 sell_vol[bk] = sell_vol.get(bk, D("0")) + notional
             else:
                 buy_vol[bk] = buy_vol.get(bk, D("0")) + notional

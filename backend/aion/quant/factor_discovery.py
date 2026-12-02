@@ -11,6 +11,7 @@ from statistics import StatisticsError, correlation, mean, stdev
 from aion.quant.factors import FactorFormula, _rank, _spearman, compute_series
 
 VERSION = 2
+EXTENDED_VERSION = VERSION + 1
 LOOKBACKS = (8, 16, 32)
 EXTENDED_LOOKBACKS = (4, 8, 16, 32, 64)
 LEAVES = ("MOMENTUM", "VOLUME_Z", "MEAN_REVERSION_Z", "RANGE_POSITION", "VOL_ADJUSTED_MOMENTUM")
@@ -281,12 +282,20 @@ def discover_extended(
 
     bars = dataset["bars"]
     split = len(bars) * 7 // 10
+    report = {
+        "algorithm_version": EXTENDED_VERSION,
+        "dataset_id": dataset["dataset_id"],
+        "horizon_bars": horizon,
+        "holdout_start_index": split,
+        "candidates": [],
+        "qd_archive": {},
+    }
     if not dataset["quality"]["eligible"] or not 1 <= horizon <= 120:
-        return {"status": "BLOCKED_DATA_QUALITY", "candidates": [], "qd_archive": {}}
+        return {**report, "status": "BLOCKED_DATA_QUALITY"}
     train = range(0, split - horizon, horizon)
     test = range(split, len(bars) - horizon, horizon)
     if len(train) < 25 or len(test) < 15:
-        return {"status": "INSUFFICIENT_NON_OVERLAPPING_LABELS", "candidates": [], "qd_archive": {}}
+        return {**report, "status": "INSUFFICIENT_NON_OVERLAPPING_LABELS"}
 
     closes = [float(bar["c"]) for bar in bars]
     opens = [float(bar["o"]) for bar in bars]
@@ -347,7 +356,7 @@ def discover_extended(
         for p in existing_peers
     ]
 
-    selected: list[tuple[list, dict]] = []
+    selected: list[tuple[list[float | None], dict]] = []
     for expression, row, ic in sorted(train_scored, key=lambda item: -abs(item[2])):
         if len(selected) >= holdout_budget:
             row["status"] = "NOT_SELECTED"
@@ -383,6 +392,9 @@ def discover_extended(
             row["status"] = "INSUFFICIENT_HOLDOUT"
             continue
         observations = aligned_observations(bars, series, test, horizon, dataset.get("funding", ()))
+        if len(observations) < 15:
+            row["status"] = "INSUFFICIENT_HOLDOUT"
+            continue
         holdout_metrics = window_metrics(observations, row["direction"], len(selected))
         row["holdout"] = holdout_metrics
         row["status"] = "PRIMARY_PASS" if holdout_metrics["passed"] else "REJECTED"
@@ -406,11 +418,8 @@ def discover_extended(
         )
 
     return {
+        **report,
         "status": "COMPLETE",
-        "algorithm_version": VERSION + 1,
-        "dataset_id": dataset["dataset_id"],
-        "horizon_bars": horizon,
-        "holdout_start_index": split,
         "llm_seeds_accepted": accepted_llm_seeds,
         "llm_seeds_rejected": rejected_llm_seeds,
         "candidates": candidates_out,

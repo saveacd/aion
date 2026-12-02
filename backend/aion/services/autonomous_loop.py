@@ -20,13 +20,15 @@ import uuid
 from decimal import Decimal
 from typing import Any
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from aion import __version__
 from aion.core.config import Settings
 from aion.core.redis import distributed_lock
 from aion.gateway.router import DynamicModelRouter
+from aion.models import SystemSetting, TradingControlState
 
 logger = logging.getLogger(__name__)
 LAB_CONTRIBUTION_SETTING_KEY = "v3_lab_contributions"
@@ -34,8 +36,6 @@ LAB_CONTRIBUTION_SETTING_KEY = "v3_lab_contributions"
 
 async def load_lab_contributions(db: AsyncSession) -> dict[str, dict[str, Any]]:
     """Load persisted laboratory contribution counters from SystemSetting."""
-    from aion.models import SystemSetting
-
     row = await db.scalar(select(SystemSetting).where(SystemSetting.key == LAB_CONTRIBUTION_SETTING_KEY))
     if row is None or not isinstance(row.value, dict):
         return {}
@@ -51,9 +51,19 @@ async def save_lab_contributions(
     delta: dict[str, dict[str, Any]],
 ) -> dict[str, dict[str, Any]]:
     """Merge new laboratory validation counts into persistent SystemSetting."""
-    from aion.models import SystemSetting
-
-    merged = await load_lab_contributions(db)
+    if not delta:
+        return await load_lab_contributions(db)
+    await db.execute(
+        pg_insert(SystemSetting).values(key=LAB_CONTRIBUTION_SETTING_KEY, value={}).on_conflict_do_nothing(
+            index_elements=[SystemSetting.key]
+        )
+    )
+    row = (
+        await db.execute(
+            select(SystemSetting).where(SystemSetting.key == LAB_CONTRIBUTION_SETTING_KEY).with_for_update()
+        )
+    ).scalar_one()
+    merged = {str(key): dict(value) for key, value in row.value.items() if isinstance(value, dict)}
     for lab_id, stats in delta.items():
         if not isinstance(stats, dict):
             continue
@@ -71,16 +81,8 @@ async def save_lab_contributions(
             6,
         )
 
-    stmt = pg_insert(SystemSetting).values(
-        key=LAB_CONTRIBUTION_SETTING_KEY,
-        value=merged,
-    )
-    await db.execute(
-        stmt.on_conflict_do_update(
-            index_elements=[SystemSetting.key],
-            set_={"value": stmt.excluded.value},
-        )
-    )
+    row.value = merged
+    await db.flush()
     return merged
 
 
@@ -123,6 +125,28 @@ def optimize_research_resources(
     }
 
 
+async def _safety_reasons(
+    db: AsyncSession, settings: Settings, symbol: str, metrics: dict[str, Any], alerts: list[dict[str, Any]],
+    venue_allowed: bool, venue_reason: str | None,
+) -> list[str]:
+    reasons = [f"CRITICAL_ALERT:{alert['code']}" for alert in alerts if alert["severity"] == "CRITICAL"]
+    control = await db.scalar(select(TradingControlState).where(TradingControlState.id == 1))
+    if control is not None:
+        if control.emergency_stop:
+            reasons.append("EMERGENCY_STOP")
+        if control.pause_ai:
+            reasons.append("AI_PAUSED")
+    ages = metrics.get("market_staleness_by_symbol", {})
+    age = ages.get(symbol)
+    if age is None:
+        reasons.append("SYMBOL_MARKET_FEED_UNVERIFIED")
+    elif age > settings.market_stale_seconds:
+        reasons.append("SYMBOL_MARKET_FEED_STALE")
+    if not venue_allowed:
+        reasons.append(venue_reason or "VENUE_ISOLATED")
+    return reasons
+
+
 async def assess_closed_loop_readiness(
     db: AsyncSession,
     *,
@@ -141,8 +165,8 @@ async def assess_closed_loop_readiness(
     sym = symbol.upper()
     metrics_map = await collect_business_metrics(db)
     alerts = evaluate_production_alerts(metrics_map)
-    critical_alerts = [a for a in alerts if a.get("severity") == "CRITICAL"]
     venue_allowed, venue_reason = await can_open_new_risk_shared(db, venue_id)
+    halt_reasons = await _safety_reasons(db, settings, sym, metrics_map, alerts, venue_allowed, venue_reason)
     lineage = await query_lineage_graph(db, user_id=user_id, symbol=sym, limit=50)
     arena = await run_champion_challenger_arena(db, user_id=user_id, symbol=sym)
     persisted_labs = await load_lab_contributions(db)
@@ -158,9 +182,10 @@ async def assess_closed_loop_readiness(
     stages = [
         {
             "stage": "1_OBSERVE_AND_DATA_QUALITY",
-            "status": "BLOCKED" if critical_alerts else ("WARN" if alerts else "READY"),
+            "status": "BLOCKED" if halt_reasons else ("WARN" if alerts else "READY"),
             "alerts_count": len(alerts),
-            "critical_alerts": [a["code"] for a in critical_alerts],
+            "critical_alerts": [alert["code"] for alert in alerts if alert["severity"] == "CRITICAL"],
+            "halt_reasons": halt_reasons,
             "market_staleness_max_seconds": metrics_map.get("market_staleness_max_seconds", -1.0),
         },
         {
@@ -198,9 +223,9 @@ async def assess_closed_loop_readiness(
         },
     ]
 
-    overall = "BLOCKED" if critical_alerts else ("DEGRADED" if (alerts or not venue_allowed) else "READY")
+    overall = "BLOCKED" if halt_reasons else ("DEGRADED" if alerts else "READY")
     return {
-        "version": "3.0.0-rc",
+        "version": __version__,
         "symbol": sym,
         "interval": interval,
         "venue_id": venue_id,
@@ -245,28 +270,27 @@ async def run_autonomous_closed_loop_tick(
     sym = symbol.upper()
     now = dt.datetime.now(dt.UTC)
 
+    lock_key = f"autonomous-loop:{user_id}:{sym}:{interval}"
+    acquired = await db.scalar(select(func.pg_try_advisory_xact_lock(func.hashtextextended(lock_key, 0))))
+    if not acquired:
+        return {
+            "status": "BUSY", "symbol": sym, "interval": interval, "venue_id": venue_id,
+            "arena": None, "attribution": None,
+            "safety_invariants": {"risk_engine_enforced": True, "order_placed": False},
+        }
+
     # Stage 1: Observe & Safety Gate
     metrics_map = await collect_business_metrics(db)
     alerts = evaluate_production_alerts(metrics_map)
-    critical_alerts = [a for a in alerts if a.get("severity") == "CRITICAL"]
     venue_allowed, venue_reason = await can_open_new_risk_shared(db, venue_id)
+    halt_reasons = await _safety_reasons(db, settings, sym, metrics_map, alerts, venue_allowed, venue_reason)
 
     dataset = await freeze_research_dataset(db, sym, interval, now)
     dataset_eligible = bool((dataset.get("quality") or {}).get("eligible"))
 
-    # Stage 4 (always safe to run): Realized Outcome Attribution & Re-Research
-    attribution_result: dict[str, Any] | None = None
-    if run_attribution:
-        attribution_result = await attribute_outcomes_and_spawn_research(
-            db,
-            user_id=user_id,
-            symbol=sym,
-            interval=interval,
-            horizon_bars=horizon_bars,
-        )
-
-    # Safety Gate: halt new blind research if CRITICAL SLO alerts or data quality fails
-    if critical_alerts or not dataset_eligible:
+    if not dataset_eligible:
+        halt_reasons.append("DATASET_QUALITY_INELIGIBLE")
+    if halt_reasons:
         cost_24h = float(metrics_map.get("model_cost_usd_24h", 0.0) or 0.0)
         daily_budget = float(getattr(settings, "model_daily_budget_usd", 25.0) or 25.0)
         persisted_labs = await load_lab_contributions(db)
@@ -275,17 +299,14 @@ async def run_autonomous_closed_loop_tick(
             "symbol": sym,
             "interval": interval,
             "venue_id": venue_id,
-            "halt_reasons": [
-                *(f"CRITICAL_ALERT:{a['code']}" for a in critical_alerts),
-                *([] if dataset_eligible else ["DATASET_QUALITY_INELIGIBLE"]),
-            ],
+            "halt_reasons": halt_reasons,
             "venue_open_allowed": venue_allowed,
             "venue_reason": venue_reason,
             "dataset_id": dataset.get("dataset_id"),
             "dataset_quality": dataset.get("quality"),
             "arena": None,
             "strategy_governance": None,
-            "attribution": attribution_result,
+            "attribution": None,
             "resource_optimization": optimize_research_resources(
                 lab_contributions=persisted_labs,
                 model_cost_24h_usd=cost_24h,
@@ -328,6 +349,12 @@ async def run_autonomous_closed_loop_tick(
 
     # Stage 3: Strategy Evolution Champion-Challenger Arena
     strategy_arena = await run_champion_challenger_arena(db, user_id=user_id, symbol=sym)
+
+    attribution_result: dict[str, Any] | None = None
+    if run_attribution:
+        attribution_result = await attribute_outcomes_and_spawn_research(
+            db, user_id=user_id, symbol=sym, interval=interval, horizon_bars=horizon_bars, commit=False,
+        )
 
     # Stage 5: Model Resource & Budget Optimization (persisted across restarts)
     cost_24h = float(metrics_map.get("model_cost_usd_24h", 0.0) or 0.0)

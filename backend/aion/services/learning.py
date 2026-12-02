@@ -382,6 +382,7 @@ async def attribute_outcomes_and_spawn_research(
     interval: str = "15m",
     horizon_bars: int = 8,
     min_regime_samples: int = 3,
+    commit: bool = True,
 ) -> dict[str, Any]:
     """Decompose realized TradeOutcomes by (mode, strategy_ref, symbol, regime),
     detect negative-expectancy regimes, record Research Lineage Graph attribution
@@ -566,7 +567,8 @@ async def attribute_outcomes_and_spawn_research(
 
         attribution_items.append(item)
 
-    await db.commit()
+    if commit:
+        await db.commit()
     return {
         "evaluated_outcomes": len(rows),
         "buckets": attribution_items,

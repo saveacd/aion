@@ -1279,3 +1279,45 @@ async def test_restarted_worker_recovers_committed_submission_without_resending(
     assert result.status == "FILLED"
     assert broker.new_order_calls == 1
     assert broker.query_calls == 1
+
+
+@pytest.mark.asyncio(loop_scope="session")
+async def test_live_entry_rechecks_venue_isolation_after_exchange_reads(db_session, admin_user, settings, monkeypatch):
+    from unittest.mock import AsyncMock
+
+    from aion.core.db import get_sessionmaker
+    from aion.exchange.venue import set_shared_venue_isolation
+    from aion.models.base import utcnow
+    from aion.services import live_trading
+
+    factory = get_sessionmaker()
+    intent = make_intent(
+        user_id=admin_user.id, status="APPROVED", expires_at=utcnow() + dt.timedelta(minutes=1),
+    )
+    db_session.add(intent)
+    db_session.add(AutopilotConfig(
+        user_id=admin_user.id, enabled=True, auto_execute=True, execution_mode="TESTNET",
+        live_authorized_at=utcnow(), symbols=["BTCUSDT"],
+    ))
+    await db_session.flush()
+    decision = make_decision()
+    decision.user_id = admin_user.id
+    decision.intent_id = intent.id
+    db_session.add(decision)
+    await db_session.commit()
+
+    async def mark_price(_symbol):
+        async with factory() as db:
+            await set_shared_venue_isolation(db, "binance_usdm", isolated=True, reason="TEST_DRILL")
+            await db.commit()
+        return SimpleNamespace(mark_price=D("100"))
+
+    exchange = AsyncMock()
+    exchange.mark_price.side_effect = mark_price
+    monkeypatch.setattr(live_trading, "resolve_live_client", AsyncMock(return_value=exchange))
+    monkeypatch.setattr(live_trading, "_rules", AsyncMock(return_value=RULES))
+    with pytest.raises(PermissionError, match="VENUE_ISOLATED"):
+        await live_trading.execute_live_entry(
+            factory, settings, user_id=admin_user.id, intent=intent, decision=decision, mode="TESTNET",
+        )
+    exchange.new_order.assert_not_awaited()

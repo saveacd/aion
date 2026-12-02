@@ -16,7 +16,7 @@ def detect_market_regime(candles: Sequence[Any]) -> dict[str, Any]:
         return {"label": "UNKNOWN", "trend_strength": None, "volatility": None, "confidence": 0.0}
     window = closes[-30:]
     net = window[-1] / window[0] - 1.0
-    changes = [(b / a) - 1.0 for a, b in zip(window, window[1:]) if a]
+    changes = [(b / a) - 1.0 for a, b in zip(window, window[1:], strict=False) if a]
     mean = sum(changes) / len(changes)
     vol = math.sqrt(sum((x - mean) ** 2 for x in changes) / max(1, len(changes) - 1))
     short = changes[-10:]

@@ -235,3 +235,25 @@ async def test_metrics_and_system_v220_v221_endpoints(client, auth_headers, monk
     )
     assert restore.status_code == 200
     assert restore.json()["isolated"] is False
+
+
+@pytest.mark.asyncio(loop_scope="session")
+async def test_budget_api_conserves_daily_loss_across_concurrent_first_reservations(client, auth_headers):
+    import asyncio
+    from decimal import Decimal
+
+    async def reserve(strategy):
+        return await client.post(
+            "/api/v1/system/venues/allocate-budgets",
+            json={
+                "account_max_exposure_usd": 100,
+                "account_daily_loss_limit_usd": 10,
+                "requests": [{"strategy_id": strategy, "requested_exposure_usd": 60}],
+            },
+            headers=auth_headers,
+        )
+
+    responses = await asyncio.gather(reserve("first"), reserve("second"))
+    assert all(response.status_code == 200 for response in responses)
+    assert sum(Decimal(response.json()["total_allocated_daily_loss_usd"]) for response in responses) == 10
+    assert sum(Decimal(response.json()["total_allocated_exposure_usd"]) for response in responses) <= 100

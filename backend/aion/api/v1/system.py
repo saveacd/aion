@@ -251,18 +251,6 @@ async def set_control(
     return ControlStateOut.model_validate(state)
 
 
-_VENUE_REGISTRY = None
-
-
-def _get_venue_registry() -> Any:
-    global _VENUE_REGISTRY
-    if _VENUE_REGISTRY is None:
-        from aion.exchange.venue import MarketRiskIsolationRegistry
-
-        _VENUE_REGISTRY = MarketRiskIsolationRegistry()
-    return _VENUE_REGISTRY
-
-
 class BudgetItemIn(AionModel):
     strategy_id: str = Field(min_length=1, max_length=96)
     venue_id: str = Field(default="binance_usdm", max_length=48)
@@ -344,6 +332,7 @@ async def get_venues(db: DbSession, user: CurrentUser) -> dict[str, Any]:
 @router.post("/venues/isolate")
 async def set_venue_isolation(
     payload: VenueIsolationRequest,
+    request: Request,
     db: DbSession,
     admin: AdminUser,
 ) -> dict[str, Any]:
@@ -356,13 +345,18 @@ async def set_venue_isolation(
         isolated=payload.isolate,
         reason=payload.reason,
     )
-    await db.commit()
-    return {
+    result = {
         "venue_id": state.venue_id,
         "isolated": state.isolated,
         "reason": state.reason,
         "consecutive_errors": state.consecutive_errors,
     }
+    await record_audit(
+        db, actor=admin.username, action="system.venue_isolation", target=state.venue_id,
+        after=result, request=request,
+    )
+    await db.commit()
+    return result
 
 
 @router.post("/venues/allocate-budgets")
@@ -393,6 +387,7 @@ async def post_allocate_strategy_budgets(
         account_max_exposure_usd=Decimal(str(payload.account_max_exposure_usd)),
         account_daily_loss_limit_usd=Decimal(str(payload.account_daily_loss_limit_usd)),
         user_scope=str(user.id),
+        outside_reserved_exposure_usd=Decimal(str(payload.existing_reserved_exposure_usd)),
     )
     await db.commit()
     return result

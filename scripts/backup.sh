@@ -20,7 +20,9 @@ USE_HOST_PG="${USE_HOST_PG:-0}"
 
 mkdir -p "$BACKUP_DIR"
 STAMP="$(date +%Y%m%d-%H%M%S)"
-TARGET="$BACKUP_DIR/aion-$STAMP.dump"
+TARGET="$BACKUP_DIR/aion-$STAMP-$$.dump"
+STAGING="$(mktemp "$BACKUP_DIR/.aion-$STAMP.XXXXXX")"
+trap 'if [ -e "$STAGING" ]; then unlink "$STAGING"; fi' EXIT
 
 run_mode="docker"
 if [ "$USE_HOST_PG" = "1" ]; then
@@ -34,30 +36,16 @@ elif ! command -v docker >/dev/null 2>&1 || ! docker ps --format '{{.Names}}' 2>
     fi
 fi
 
-# -Fc：自定义格式，支持并行与选择性还原
+# 自定义格式是二进制，容器备份不能分配伪终端。
 if [ "$run_mode" = "docker" ]; then
-    docker exec -t "$CONTAINER" pg_dump -U "$DB_USER" -d "$DB_NAME" -Fc > "$TARGET.tmp"
+    docker exec "$CONTAINER" pg_dump -U "$DB_USER" -d "$DB_NAME" -Fc > "$STAGING"
+    docker exec -i "$CONTAINER" pg_restore -l < "$STAGING" > /dev/null
 else
-    PGPASSWORD="${POSTGRES_PASSWORD:-${PGPASSWORD:-}}" pg_dump -h "$DB_HOST" -p "$DB_PORT" -U "$DB_USER" -d "$DB_NAME" -Fc > "$TARGET.tmp"
+    PGPASSWORD="${POSTGRES_PASSWORD:-${PGPASSWORD:-}}" pg_dump -h "$DB_HOST" -p "$DB_PORT" -U "$DB_USER" -d "$DB_NAME" -Fc > "$STAGING"
+    pg_restore -l "$STAGING" > /dev/null
 fi
-mv "$TARGET.tmp" "$TARGET"
+mv "$STAGING" "$TARGET"
 
 SIZE="$(du -h "$TARGET" | cut -f1)"
-echo "[$(date -Is)] 备份完成 ($run_mode) $TARGET ($SIZE)"
-
-# 清理过期备份
+echo "[$(date -Is)] 备份完成并通过归档目录校验 ($run_mode) $TARGET ($SIZE)"
 find "$BACKUP_DIR" -name 'aion-*.dump' -type f -mtime "+$KEEP_DAYS" -print -delete
-
-# 校验：确认能读取归档目录头部
-if [ "$run_mode" = "docker" ]; then
-    if ! docker exec -i "$CONTAINER" pg_restore -l < "$TARGET" > /dev/null; then
-        echo "[$(date -Is)] 警告：备份文件 $TARGET 校验失败" >&2
-        exit 2
-    fi
-else
-    if ! pg_restore -l "$TARGET" > /dev/null; then
-        echo "[$(date -Is)] 警告：备份文件 $TARGET 校验失败" >&2
-        exit 2
-    fi
-fi
-echo "[$(date -Is)] 校验通过"

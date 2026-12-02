@@ -2,7 +2,7 @@
 
 > **目标分支**：`v2.16.1-dev`（`saveacd/aion`）  
 > **受保护基线**：`main`（`e032a804`）—— **严禁直接向 `main` 提交或强推**，所有研发与验收一律在 `v2.16.1-dev` 进行。  
-> **当前状态**：`v3.0.0-rc`（代码与三端契约已收口，待独立外部宿主机执行集成与真机验收）  
+> **当前状态**。运行版本为 `v2.16.1.dev0`，正在进行 3.0 集成验证。
 > **Alembic 迁移头**：`d318f9b53c21`（线性单头：`f216c17a203b` → `bd214e849e35` → `c317e8a42b10` → `d318f9b53c21`）  
 > **核心总工程书**：[`docs/Aion 3 0 Master Task Book V2 6.md`](Aion%203%200%20Master%20Task%20Book%20V2%206.md)
 
@@ -71,7 +71,7 @@
 
 ### 3.6 多端同步（Web Console / 官网 / Android）
 - **Web 控制台**：`backend/aion/web/index.html`（风险页接入组合 VaR/ES、五情景压力测试、多市场隔离与 PHASE 09 闭环巡检；研究实验室接入六大实验室盲测、交易归因、研究谱系、数据质量评分、QD 档案与 Champion–Challenger 竞技场）。
-- **官网**：`backend/aion/web/site/index.html`（已同步至 AION 3.0-RC 能力说明并保留 §10.5 诚实边界）。
+- **官网**：`backend/aion/web/site/index.html`（已同步至 AION 3.0 集成开发能力说明并保留 §10.5 诚实边界）。
 - **Android 客户端**：
   - `data/AionApi.kt`、`data/AionRepository.kt`：完整对齐 v2.15–v3.0 接口（含 `@Query("symbol")` 归因接口、`runResearchArena`、`portfolioStressTest`）。
   - `ui/screens/SystemScreen.kt`：闭环状态、生产观测指标、市场隔离状态与「执行一轮安全闭环巡检（不下单）」按钮。
@@ -80,9 +80,9 @@
 
 ---
 
-## 4. 已完成的关键审查修复（A01–A18 与联调契约）
+## 4. 审查修复记录（A01–A18 与联调契约）
 
-历史全部审查缺陷与联调契约对齐均已合并代码并附带回归测试：
+以下是此前合入的修复及对应测试。发布前仍需核对正常调用入口和真实环境。
 - `backend/tests/test_batch1_a01_a06_fixes.py`：A01 首单/改单组合风控、A02 回测与 PAPER 方向一致、A03 衰退回滚幂等与账本绑定、A04 `restore.sh` 临时库原子切库、A05 共享持久化市场隔离接入风控、A06 预算严格守恒与跨市场原子预留。
 - `backend/tests/test_batch2a_a07_a11_fixes.py`：A07 折内拟合与 PBO 强制门禁、A08 组合扣费净收益与时间戳对齐、A09 权重上限现金留存、A10 竞技场同交易对冠军健康与独立基准、A11 VaR/相关性 UTC 时间戳交集对齐。
 - `backend/tests/test_batch2b_a12_a14_fixes.py`：A12 时钟漂移与延迟分离及 `UNVERIFIED` 告警、A13 微结构冻结与 `aggTrades` 游标补齐、A14 QD 档案 `ACTIVE + passed=True` 门禁。
@@ -92,32 +92,21 @@
 
 ---
 
-## 5. 外部环境待验收清单（A19 及编译真机项）
+## 5. 集成验证与剩余事项
 
-受限于无守护进程沙盒，以下 **5 项** 仍需在具备真实数据库、Gradle 与交易所测试网的宿主机完成最终签收，**未实测前不得宣称通过**：
+### 本地验证
 
-1. **PostgreSQL 16 + Redis 7 全量集成测试（A19）**
-   ```bash
-   cd backend
-   alembic upgrade head && alembic heads   # 确认唯一头 d318f9b53c21
-   pytest -q --tb=short
-   ruff check aion
-   ```
-   *(注：沙盒内 Python 3.11 对 `quant/metrics.py` 的 3.12 `type` 别名语法需真实 Python 3.12 环境运行。)*
-2. **`scripts/restore.sh` 实库备份恢复演练**：在独立演练库验证 `backup.sh → restore.sh` 原子切库与 `d318f9b53c21` 全部业务表完整性。
-3. **Binance Testnet 真实故障注入演练**：验证 Algo Order 保护单下单/撤单/触发、网络超时查询恢复与对账阻断。
-4. **7×24 稳定性压测**：开启 `AION_AUTOPILOT_ENABLED=true`、`AION_RESEARCH_WORKER_ENABLED=true`、`AION_INGEST_ENABLED=true` 观察长期内存、Redis 锁与延迟指标。
-5. **Android 客户端编译与真机联调**：
-   ```bash
-   cd android
-   gradle assembleDebug
-   ```
-   核对 `app/build/outputs/apk/debug/app-debug.apk` 生成并在真机/模拟器走通登录、风控压力测试、研究实验室盲测与系统闭环巡检。
+- 后端使用 Python 3.12、PostgreSQL 16.2 和 Redis 7.4.8。Alembic 在独立数据库升级到 `d318f9b53c21`。
+- 监控使用按账户、模式、品种和方向匹配的交易所止损单编号。市场隔离和预算使用 PostgreSQL 锁保护首次并发写入，预算计入已预留的亏损额度。
+- 扩展发现和旧发现均可从保存的版本及数据复算。盘口已按实际模型字段读入，缺少足够样本的实验保留可查询的结果。
+- 闭环巡检检查 AI 暂停、急停、所属市场数据和共享隔离状态。暂停时不触发盲测或归因立项，巡检使用同一事务，避免并发重入。Web 与 Android 显示暂停原因。
+- 浏览器在本地 PAPER 环境走通官网、管理员登录、控制台监控、暂停状态巡检和组合同类压力测试。Android 运行 `:app:compileDebugKotlin`，交付源码。
+- 宿主机 PostgreSQL 备份恢复通过成功和失败演练。截断归档保留旧库，完整归档恢复到 `d318f9b53c21` 共 58 张表，原库默认留存。可设置 `AION_RESTORE_EXPECTED_REVISION` 约束恢复版本。切库前要停止占用目标数据库的服务连接。
 
----
+### 发布前仍待完成
 
-## 6. 后续接手建议（给下一位工程师 / GPT）
-
-1. 先在目标主机跑通 **第 5 节** 的全量 `pytest`（Python 3.12 + PG16 + Redis7）与 `gradle assembleDebug`，把所有真实失败项逐一清零。
-2. 如需开启无人值守闭环研究，在 `backend/.env` 中显式设置 `AION_AUTONOMOUS_LOOP_ENABLED=true` 并配置合理的 `AION_AUTONOMOUS_LOOP_INTERVAL_SECONDS`（默认 `1800`）与大模型每日预算上限。
-3. 所有提交继续保持在 `v2.16.1-dev` 分支，待 **第 5 节** 全部验收项签收后，再由仓库维护者发起向 `main` 的合并发布。
+1. 用真实 Binance Testnet 验证保护单下单、撤销、触发、断线恢复和对账阻断。测试应使用独立测试账户及现有授权。
+2. 做 7×24 运行验证，覆盖研究、数据采集和多实例任务恢复，并核验监控报警投递和灰度回滚。
+3. 补齐真实策略预算与交易执行的关联。当前预算接口可以独立预留，实际委托仍需完成预算消费、撤销、拒绝和重启后的释放核对。
+4. 继续验证因子特征由档案到回测、PAPER 和决策的时点一致性，以及市场研究到策略执行和归因的端到端证据。
+5. 完成 Android 真机和移动端 Web 流程验证，并根据验收记录更新版本。日常开发继续使用 `v2.16.1-dev`，正式发布从 `main` 进行。

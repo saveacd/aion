@@ -10,9 +10,9 @@ import pytest
 from sqlalchemy import select
 
 from aion.core.db import get_sessionmaker
-from aion.models.market import MarketCandle, MarketCandleRevision
+from aion.models.market import MarketCandle, MarketCandleRevision, MarketOrderBookSnapshot
 from aion.quant.datasets import freeze_candles
-from aion.quant.factor_discovery import discover, evaluate_expression, parse_expression
+from aion.quant.factor_discovery import EXTENDED_VERSION, discover, evaluate_expression, parse_expression
 from aion.services.market_ingest import _upsert_candles
 from aion.services.research_worker import process_one
 
@@ -110,3 +110,30 @@ async def test_authenticated_research_task_publishes_replayable_results(client, 
     listed = (await client.get(path, headers=auth_headers)).json()
     assert "bars" not in listed[0]["result"]["dataset"]
     assert listed[0]["result"]["discovery"]["candidate_count"] > 0
+
+
+@pytest.mark.asyncio(loop_scope="session")
+@pytest.mark.parametrize(("candle_count", "expected"), [(480, "COMPLETE"), (50, "INSUFFICIENT_NON_OVERLAPPING_LABELS")])
+async def test_microstructure_task_can_be_persisted_and_replayed(client, auth_headers, settings, candle_count, expected):
+    factory = get_sessionmaker()
+    async with factory() as db:
+        db.add_all(candles(candle_count))
+        db.add(MarketOrderBookSnapshot(
+            symbol="BTCUSDT", captured_at=START + dt.timedelta(minutes=5), best_bid=D("99"),
+            best_ask=D("101"), spread_bps=D("200"), bid_depth_usd=D("300"),
+            ask_depth_usd=D("100"), imbalance_ratio=D("0.5"),
+        ))
+        await db.commit()
+    path = "/api/v1/factors/research/tasks"
+    queued = await client.post(path, headers=auth_headers, json={"symbol": "BTCUSDT", "horizon_bars": 2})
+    assert queued.status_code == 202, queued.text
+    assert await process_one(factory, settings)
+    task_path = f"{path}/{queued.json()['id']}"
+    task = (await client.get(task_path, headers=auth_headers)).json()
+    assert task["status"] == "SUCCEEDED", task["error"]
+    assert D(task["result"]["dataset"]["bars"][0]["orderbook_imbalance"]) == D("0.5")
+    assert task["result"]["discovery"]["status"] == expected
+    replay = await client.post(f"{task_path}/replay", headers=auth_headers)
+    assert replay.status_code == 200, replay.text
+    assert replay.json()["algorithm_version"] == EXTENDED_VERSION
+    assert replay.json()["match"]

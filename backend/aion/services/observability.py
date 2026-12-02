@@ -73,20 +73,21 @@ async def collect_business_metrics(db: AsyncSession) -> dict[str, Any]:
         (orders_rejected / orders_total) if orders_total > 0 else 0.0
     )
 
-    # Check BOTH missing sl_order_id AND canceled/rejected/expired SL orders (A18).
-    active_sl_statuses = ("NEW", "PARTIALLY_FILLED", "PENDING", "OPEN", "ACCEPTED")
-    unprotected_stmt = (
-        select(func.count())
-        .select_from(LivePosition)
-        .outerjoin(Order, LivePosition.sl_order_id == Order.id)
+    active_stop = (
+        select(Order.id)
         .where(
-            LivePosition.status == "OPEN",
-            (LivePosition.sl_order_id.is_(None))
-            | (Order.id.is_(None))
-            | (Order.status.notin_(active_sl_statuses)),
+            Order.exchange_order_id == LivePosition.sl_order_id,
+            Order.user_id == LivePosition.user_id,
+            Order.mode == LivePosition.mode,
+            Order.symbol == LivePosition.symbol,
+            Order.position_side == LivePosition.position_side,
+            Order.purpose == "PROTECTIVE",
+            Order.order_type.in_(("STOP", "STOP_MARKET")),
+            Order.status.in_(("ACKNOWLEDGED", "PARTIALLY_FILLED")),
         )
+        .exists()
     )
-    unprotected_live = int((await db.execute(unprotected_stmt)).scalar_one() or 0)
+    unprotected_live = await _count(LivePosition, LivePosition.status == "OPEN", ~active_stop)
     blocking_reconcile = await _count(
         ReconciliationRun,
         ReconciliationRun.blocking.is_(True),

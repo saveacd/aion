@@ -80,19 +80,9 @@ def test_phase09_optimize_research_resources_tracks_budget_pressure_and_leaderbo
     assert lb[0]["contribution_score"] > lb[1]["contribution_score"]
 
 
-@pytest.mark.asyncio
-async def test_phase09_save_lab_contributions_accumulates_across_ticks() -> None:
-    store: dict[str, dict] = {}
-
-    class _FakeDb:
-        async def scalar(self, stmt):
-            return SimpleNamespace(value=store.get("v3_lab_contributions")) if "v3_lab_contributions" in store else None
-
-        async def execute(self, stmt):
-            params = stmt.compile().params
-            store["v3_lab_contributions"] = params["value"]
-
-    db = _FakeDb()
+@pytest.mark.asyncio(loop_scope="session")
+async def test_phase09_save_lab_contributions_accumulates_across_ticks(db_session) -> None:
+    db = db_session
     m1 = await save_lab_contributions(db, {"lab_a": {"submitted": 2, "validated": 1, "best_oos_rank_ic": 0.04}})
     m2 = await save_lab_contributions(db, {"lab_a": {"submitted": 3, "validated": 2, "best_oos_rank_ic": 0.06}})
     assert m1["lab_a"]["submitted"] == 2
@@ -104,11 +94,11 @@ async def test_phase09_save_lab_contributions_accumulates_across_ticks() -> None
 @pytest.mark.asyncio
 async def test_phase09_closed_loop_tick_completes_all_stages_without_order_bypass() -> None:
     user_id = uuid.uuid4()
-    settings = SimpleNamespace(model_daily_budget_usd=25.0, mainnet_enabled=False)
+    settings = SimpleNamespace(model_daily_budget_usd=25.0, mainnet_enabled=False, market_stale_seconds=90)
 
     class _FakeDb:
         async def scalar(self, stmt):
-            return None
+            return True if "pg_try_advisory_xact_lock" in str(stmt) else None
 
         async def execute(self, stmt):
             return None
@@ -147,6 +137,7 @@ async def test_phase09_closed_loop_tick_completes_all_stages_without_order_bypas
         patch("aion.services.research_lineage.list_failed_fingerprints", AsyncMock(return_value=set())),
         patch("aion.agents.research_network.run_blind_arena_cycle", return_value=fake_arena),
         patch("aion.services.research_lineage.persist_arena_lineage", AsyncMock(return_value={"nodes_recorded": 4, "edges_recorded": 3})),
+        patch("aion.services.autonomous_loop.save_lab_contributions", AsyncMock(return_value=fake_arena["laboratory_contributions"])),
         patch("aion.services.strategy_governance.run_champion_challenger_arena", AsyncMock(return_value={"champion": {"healthy": True}, "challengers": [], "recommended_promotion": None})),
         patch("aion.services.learning.attribute_outcomes_and_spawn_research", AsyncMock(return_value={"evaluated_outcomes": 6, "buckets": [], "spawned_task_ids": ["t1"]})),
     ):
@@ -172,11 +163,11 @@ async def test_phase09_closed_loop_tick_completes_all_stages_without_order_bypas
 @pytest.mark.asyncio
 async def test_phase09_closed_loop_halts_on_critical_alert_or_ineligible_dataset() -> None:
     user_id = uuid.uuid4()
-    settings = SimpleNamespace(model_daily_budget_usd=25.0, mainnet_enabled=False)
+    settings = SimpleNamespace(model_daily_budget_usd=25.0, mainnet_enabled=False, market_stale_seconds=90)
 
     class _FakeDb:
         async def scalar(self, stmt):
-            return None
+            return True if "pg_try_advisory_xact_lock" in str(stmt) else None
 
         async def commit(self):
             return None
@@ -203,21 +194,23 @@ async def test_phase09_closed_loop_halts_on_critical_alert_or_ineligible_dataset
     assert "CRITICAL_ALERT:UNPROTECTED_LIVE_POSITION" in report["halt_reasons"]
     assert "DATASET_QUALITY_INELIGIBLE" in report["halt_reasons"]
     assert report["arena"] is None
+    assert report["attribution"] is None
     assert report["safety_invariants"]["order_placed"] is False
 
 
 @pytest.mark.asyncio
 async def test_phase09_assess_readiness_reports_six_stages() -> None:
     user_id = uuid.uuid4()
-    settings = SimpleNamespace(model_daily_budget_usd=25.0, mainnet_enabled=False)
+    settings = SimpleNamespace(model_daily_budget_usd=25.0, mainnet_enabled=False, market_stale_seconds=90)
 
     class _FakeDb:
         async def scalar(self, stmt):
-            return None
+            return True if "pg_try_advisory_xact_lock" in str(stmt) else None
 
     healthy_metrics = {
         "market_staleness_seconds": 8.0,
         "market_staleness_max_seconds": 8.0,
+        "market_staleness_by_symbol": {"BTCUSDT": 8.0},
         "model_cost_usd_24h": 2.0,
         "trade_outcomes_total": 5,
         "research_tasks_queued": 0,
@@ -256,10 +249,32 @@ async def test_autonomous_loop_reads_arena_leaderboard_and_winner(monkeypatch) -
 
     snap = await loop_mod.assess_closed_loop_readiness(
         AsyncMock(),
-        settings=SimpleNamespace(model_daily_budget_usd=10.0, mainnet_enabled=False),
+        settings=SimpleNamespace(model_daily_budget_usd=10.0, mainnet_enabled=False, market_stale_seconds=90),
         user_id=uuid.uuid4(),
         symbol="BTCUSDT",
     )
     stage3 = next(s for s in snap["stages"] if s["stage"] == "3_STRATEGY_EVOLUTION_ARENA")
     assert stage3["challengers_count"] == 1
     assert stage3["recommended_promotion"]["name"] == "ChallengerAlpha"
+
+
+@pytest.mark.asyncio(loop_scope="session")
+async def test_closed_loop_respects_global_pause_and_reports_same_halt_in_status(client, auth_headers):
+    from aion.core.db import get_sessionmaker
+    from aion.models import MarketSnapshot, TradingControlState
+
+    async with get_sessionmaker()() as db:
+        db.add(TradingControlState(id=1, pause_ai=True))
+        db.add(MarketSnapshot(symbol="BTCUSDT", captured_at=dt.datetime.now(dt.UTC), last_price=100))
+        await db.commit()
+
+    path = "/api/v1/system/autonomous-loop"
+    snapshot = await client.get(path, headers=auth_headers)
+    assert snapshot.status_code == 200, snapshot.text
+    assert snapshot.json()["overall_status"] == "BLOCKED"
+    assert "AI_PAUSED" in snapshot.json()["stages"][0]["halt_reasons"]
+    result = await client.post(f"{path}/tick", headers=auth_headers, json={})
+    assert result.status_code == 200, result.text
+    assert result.json()["status"] == "HALTED_SAFETY_GATE"
+    assert "AI_PAUSED" in result.json()["halt_reasons"]
+    assert result.json()["attribution"] is None

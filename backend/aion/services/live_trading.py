@@ -841,6 +841,19 @@ async def execute_live_entry(
             if exc.code != -4046:
                 logger.warning("set_leverage failed for %s: %s", intent.symbol, exc)
 
+        # Exchange reads may outlast the approval. Recheck the shared interlocks before submission.
+        from aion.exchange.venue import can_open_new_risk_shared
+
+        async with session_factory() as db:
+            blocked = await agent_mutation_block(db, settings, user_id=user_id, mode=mode, symbol=intent.symbol)
+            if blocked:
+                raise PermissionError(blocked)
+            venue_allowed, venue_reason = await can_open_new_risk_shared(db)
+            if not venue_allowed:
+                raise PermissionError(venue_reason or "VENUE_ISOLATED")
+            if intent.expires_at <= utcnow():
+                raise PermissionError("entry intent expired before order submission")
+
         engine = ExecutionEngine(client, session_factory)
         order = await engine.submit(intent, decision, rules)
 

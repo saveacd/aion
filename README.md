@@ -8,7 +8,7 @@
 
 项目的核心目标，是让**确定性量化研究**与 **LLM 多智能体决策**在严格的风控边界内形成 24 小时闭环：**研究系统持续发现并验证有统计优势的因子与策略，AI 交易系统结合实时行情、账户仓位与因子信号 24 小时自主开平仓和保护仓位，交易结果再通过定量归因反哺下一轮因子研究。**
 
-> 当前版本：**v3.0.0-rc**（开发分支 [`v2.16.1-dev`](https://github.com/saveacd/aion/tree/v2.16.1-dev) · 受保护基线 `main`）  
+> 当前版本 **v2.16.1.dev0**，正在进行 AION 3.0 集成验证。研发使用 [`v2.16.1-dev`](https://github.com/saveacd/aion/tree/v2.16.1-dev)，`main` 用于正式发布。
 > 核心文档：[AION 3.0 总任务书 v2.6](docs/Aion%203%200%20Master%20Task%20Book%20V2%206.md) · [工程交接与验收指南](docs/HANDOFF.md) · [Android 客户端文档](android/README.md) · [官网源码](backend/aion/web/site/)
 
 ![Python](https://img.shields.io/badge/Python-3.12-3776AB?logo=python&logoColor=white)
@@ -233,7 +233,7 @@ pytest -q
 ruff check aion
 ```
 
-- **当前验证边界**：`v2.16.1-dev` 已完成核心引擎、静态检查与单测回归；完整 PostgreSQL 16 + Redis 7 全量集成测试（`A19`）、`scripts/restore.sh` 实库恢复演练、Binance Testnet 真实故障注入、7×24 稳定性压测及 Android 真机 `gradle assembleDebug` 仍需在目标宿主机完成验收（清单见 [`docs/HANDOFF.md`](docs/HANDOFF.md)）。
+- **验收状态**。开发分支已进入集成验证。按交接文档核对可复现的本地结果，以及 Binance Testnet、长期运行和 Android 真机等现场验收。 [验收清单](docs/HANDOFF.md)
 - **免责声明**：本项目采用 MIT License（详见 [`LICENSE`](LICENSE)），仅用于软件工程与量化研究学习，不构成投资建议或盈利保证。加密合约交易具有极高风险，在未完成独立环境验收与安全审查前，请勿直接用于真实资金自动交易。
 
 ---

@@ -359,7 +359,7 @@ async def get_factor_research_task(task_id: uuid.UUID, user: CurrentUser, db: Db
 @router.post("/research/tasks/{task_id}/replay")
 async def replay_discovery(task_id: uuid.UUID, user: CurrentUser, db: DbSession):
     """Recompute the archived discovery without changing library state."""
-    from aion.quant.factor_discovery import VERSION, discover
+    from aion.quant.factor_discovery import EXTENDED_VERSION, VERSION, discover, discover_extended
     from aion.services.discovery_library import replay_evidence
 
     row = await db.scalar(select(FactorResearchTask).where(
@@ -369,14 +369,16 @@ async def replay_discovery(task_id: uuid.UUID, user: CurrentUser, db: DbSession)
         raise AppError(ErrorCode.NOT_FOUND, "Research task not found.")
     stored = row.result.get("discovery")
     dataset = row.result.get("dataset")
-    if not stored or not dataset or stored.get("algorithm_version") != VERSION:
+    algorithm_version = (stored or {}).get("algorithm_version")
+    evaluator = {VERSION: discover, EXTENDED_VERSION: discover_extended}.get(algorithm_version)
+    if not dataset or evaluator is None:
         raise AppError(ErrorCode.CONFLICT, "Archived run needs its original evaluator version.")
     peers = row.result.get("peer_datasets") or {}
     evidence = [item for item in row.result.get("discovery_library", []) if item.get("validation_request")]
-    recomputed = await asyncio.to_thread(discover, dataset, row.horizon_bars)
+    recomputed = await asyncio.to_thread(evaluator, dataset, row.horizon_bars)
     matched_evidence = await asyncio.to_thread(lambda: sum(replay_evidence(dataset, peers, item) for item in evidence))
     return {"dataset_id": dataset["dataset_id"], "match": recomputed == stored and matched_evidence == len(evidence),
-            "algorithm_version": VERSION, "validation_runs": len(evidence), "matched_validation_runs": matched_evidence}
+            "algorithm_version": algorithm_version, "validation_runs": len(evidence), "matched_validation_runs": matched_evidence}
 
 
 @router.get("/research/tasks/{task_id}/logs", response_model=list[ResearchTaskLogOut])

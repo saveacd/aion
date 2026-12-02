@@ -21,12 +21,11 @@ from __future__ import annotations
 
 import datetime as dt
 import statistics
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from decimal import Decimal
 from enum import StrEnum
 from typing import Protocol
-from collections.abc import Mapping
 
 from aion.quant import metrics
 from aion.quant.candles import Candle

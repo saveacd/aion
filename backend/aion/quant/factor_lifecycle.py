@@ -7,8 +7,9 @@ out-of-sample gate. Insufficient data never changes status.
 """
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import Any, Sequence
+from typing import Any
 
 from aion.quant.factors import FactorFormula, evaluate_factor
 

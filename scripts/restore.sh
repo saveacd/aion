@@ -15,7 +15,8 @@ DB_USER="${POSTGRES_USER:-aion}"
 DB_HOST="${POSTGRES_HOST:-127.0.0.1}"
 DB_PORT="${POSTGRES_PORT:-5432}"
 CONTAINER="${DB_CONTAINER:-aion-db-1}"
-KEEP_PRE_RESTORE_DB="${KEEP_PRE_RESTORE_DB:-0}"
+KEEP_PRE_RESTORE_DB="${KEEP_PRE_RESTORE_DB:-1}"
+EXPECTED_REVISION="${AION_RESTORE_EXPECTED_REVISION:-}"
 
 # 显式模式选择：兼容 USE_HOST_PG=1，但绝不静默降级
 if [ -n "${RESTORE_MODE:-}" ]; then
@@ -33,6 +34,10 @@ esac
 
 [ -f "$FILE" ] || { echo "文件不存在: $FILE" >&2; exit 1; }
 [ -s "$FILE" ] || { echo "备份文件为空: $FILE" >&2; exit 1; }
+if [[ ! "$DB_NAME" =~ ^[a-zA-Z_][a-zA-Z_0-9]*$ || ! "$DB_USER" =~ ^[a-zA-Z_][a-zA-Z_0-9]*$ ]]; then
+    echo "数据库和用户标识仅支持字母、数字或下划线，且不能以数字开头。" >&2
+    exit 1
+fi
 
 if [ "${CONFIRM_RESTORE:-}" = "RESTORE" ]; then
     CONFIRM="RESTORE"
@@ -57,14 +62,18 @@ fi
 STAGING_DB="${DB_NAME}_restore_staging_$$"
 BACKUP_OLD_DB="${DB_NAME}_pre_restore_$$"
 STAGING_CREATED=0
+if [ "${#STAGING_DB}" -gt 63 ]; then
+    echo "目标数据库名过长，无法创建安全的演练库名称。" >&2
+    exit 1
+fi
 
 run_psql() {
     local target_db="$1"
     local sql="$2"
     if [ "$RUN_MODE" = "docker" ]; then
-        docker exec -i "$CONTAINER" psql -U "$DB_USER" -d "$target_db" -v ON_ERROR_STOP=1 -tAc "$sql"
+        docker exec -i "$CONTAINER" psql -X -U "$DB_USER" -d "$target_db" -v ON_ERROR_STOP=1 -tAc "$sql"
     else
-        psql -h "$DB_HOST" -p "$DB_PORT" -U "$DB_USER" -d "$target_db" -v ON_ERROR_STOP=1 -tAc "$sql"
+        psql -X -h "$DB_HOST" -p "$DB_PORT" -U "$DB_USER" -d "$target_db" -v ON_ERROR_STOP=1 -tAc "$sql"
     fi
 }
 
@@ -102,28 +111,23 @@ if [ -z "$TABLE_COUNT" ] || [ "$TABLE_COUNT" -lt 1 ]; then
     exit 1
 fi
 
-HAS_ALEMBIC="$(run_psql "$STAGING_DB" "SELECT count(*) FROM information_schema.tables WHERE table_schema = 'public' AND table_name = 'alembic_version';")"
-if [ "$HAS_ALEMBIC" = "1" ]; then
-    ALEMBIC_REV="$(run_psql "$STAGING_DB" "SELECT version_num FROM alembic_version LIMIT 1;")"
-    if [ -z "$ALEMBIC_REV" ]; then
-        echo "错误: 临时库 $STAGING_DB 缺少 alembic_version 记录，中止切换。" >&2
-        exit 1
-    fi
+SCHEMA_OK="$(run_psql "$STAGING_DB" "SELECT to_regclass('public.alembic_version') IS NOT NULL AND to_regclass('public.users') IS NOT NULL AND to_regclass('public.orders') IS NOT NULL AND to_regclass('public.trade_intents') IS NOT NULL;")"
+if [ "$SCHEMA_OK" != "t" ]; then
+    echo "错误: 临时库缺少 AION 必要的业务表或迁移记录，切换中止。" >&2
+    exit 1
+fi
+ALEMBIC_REV="$(run_psql "$STAGING_DB" "SELECT version_num FROM public.alembic_version;")"
+if [[ ! "$ALEMBIC_REV" =~ ^[a-zA-Z0-9_]+$ ]] || { [ -n "$EXPECTED_REVISION" ] && [ "$ALEMBIC_REV" != "$EXPECTED_REVISION" ]; }; then
+    echo "错误: 临时库 Alembic 迁移记录无效或与预期不符，切换中止。" >&2
+    exit 1
 fi
 
-# 4. 临时库校验全部通过，执行原子切库
+# 一次事务内切换两个名字。连接未排空时 PostgreSQL 会回滚切换。
 TARGET_EXISTS="$(run_psql postgres "SELECT 1 FROM pg_database WHERE datname = '$DB_NAME';")"
 if [ "$TARGET_EXISTS" = "1" ]; then
-    run_psql postgres "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = '$DB_NAME' AND pid <> pg_backend_pid();" > /dev/null || true
-    run_psql postgres "ALTER DATABASE \"$DB_NAME\" RENAME TO \"$BACKUP_OLD_DB\";" > /dev/null
-fi
-
-if ! run_psql postgres "ALTER DATABASE \"$STAGING_DB\" RENAME TO \"$DB_NAME\";" > /dev/null; then
-    if [ "$TARGET_EXISTS" = "1" ]; then
-        run_psql postgres "ALTER DATABASE \"$BACKUP_OLD_DB\" RENAME TO \"$DB_NAME\";" > /dev/null || true
-    fi
-    echo "错误: 切换目标库失败，已还原原库 $DB_NAME。" >&2
-    exit 1
+    run_psql postgres "BEGIN; ALTER DATABASE \"$DB_NAME\" RENAME TO \"$BACKUP_OLD_DB\"; ALTER DATABASE \"$STAGING_DB\" RENAME TO \"$DB_NAME\"; COMMIT;" > /dev/null
+else
+    run_psql postgres "ALTER DATABASE \"$STAGING_DB\" RENAME TO \"$DB_NAME\";" > /dev/null
 fi
 STAGING_CREATED=0
 
@@ -131,4 +135,7 @@ if [ "$TARGET_EXISTS" = "1" ] && [ "$KEEP_PRE_RESTORE_DB" != "1" ]; then
     run_psql postgres "DROP DATABASE IF EXISTS \"$BACKUP_OLD_DB\";" > /dev/null || true
 fi
 
-echo "恢复完成 ($RUN_MODE -> $DB_NAME, 表数量=$TABLE_COUNT)。请启动后端并检查 /readyz 与 show-status。"
+if [ "$TARGET_EXISTS" = "1" ] && [ "$KEEP_PRE_RESTORE_DB" = "1" ]; then
+    echo "旧库保留为 $BACKUP_OLD_DB，可在验收完成后归档。"
+fi
+echo "恢复完成 ($RUN_MODE -> $DB_NAME, 迁移=$ALEMBIC_REV, 表数量=$TABLE_COUNT)。请启动后端并检查 /readyz 与 show-status。"

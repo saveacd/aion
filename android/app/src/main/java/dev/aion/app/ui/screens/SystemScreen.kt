@@ -84,7 +84,12 @@ class SystemViewModel(container: AppContainer) : BaseViewModel(container) {
                     val status = (res.data["status"] as? JsonPrimitive)?.contentOrNull ?: "COMPLETED"
                     val validated = ((res.data["arena"] as? JsonObject)?.get("validated_count") as? JsonPrimitive)?.contentOrNull ?: "0"
                     val spawned = ((res.data["attribution"] as? JsonObject)?.get("spawned_task_ids") as? JsonArray)?.size ?: 0
-                    loopTickResult.value = "巡检状态：$status · 盲测通过 $validated · 归因立项 $spawned"
+                    val reasons = (res.data["halt_reasons"] as? JsonArray).orEmpty()
+                        .mapNotNull { (it as? JsonPrimitive)?.contentOrNull }
+                    loopTickResult.value = buildString {
+                        append("巡检状态：$status · 盲测通过 $validated · 归因立项 $spawned")
+                        if (reasons.isNotEmpty()) append(" · 暂停原因：${reasons.joinToString("、")}")
+                    }
                     refresh()
                 }
                 is ApiResult.Failure -> {
