@@ -148,9 +148,9 @@ class BacktestList(AionModel):
 
 
 async def _get_strategy(
-    db: AsyncSession, strategy_id: uuid.UUID, user: CurrentUser
+    db: AsyncSession, strategy_id: uuid.UUID, user: CurrentUser, *, lock: bool = False
 ) -> Strategy:
-    strategy = await db.get(Strategy, strategy_id)
+    strategy = await db.get(Strategy, strategy_id, with_for_update=lock)
     if strategy is None:
         raise AppError(ErrorCode.NOT_FOUND, "Strategy not found.")
     assert_owner(user, strategy.user_id, "Strategy not found.")
@@ -273,7 +273,7 @@ async def create_version(
     db: DbSession,
     user: CurrentUser,
 ) -> VersionOut:
-    strategy = await _get_strategy(db, strategy_id, user)
+    strategy = await _get_strategy(db, strategy_id, user, lock=True)
     latest = (
         await db.execute(
             select(func.max(StrategyVersion.version)).where(
@@ -314,7 +314,7 @@ async def transition_state(
     db: DbSession,
     user: CurrentUser,
 ) -> StrategyOut:
-    strategy = await _get_strategy(db, strategy_id, user)
+    strategy = await _get_strategy(db, strategy_id, user, lock=True)
     if payload.state not in STRATEGY_STATES:
         raise AppError(ErrorCode.VALIDATION_ERROR, "Unknown strategy state.")
 
@@ -455,7 +455,7 @@ async def rollback_strategy(
     user: CurrentUser,
 ) -> StrategyOut:
     """Restore a previously approved version without changing its immutable record."""
-    strategy = await _get_strategy(db, strategy_id, user)
+    strategy = await _get_strategy(db, strategy_id, user, lock=True)
     if payload.version_id is None:
         raise AppError(ErrorCode.VALIDATION_ERROR, "version_id is required.")
     version = await db.get(StrategyVersion, payload.version_id)
@@ -476,6 +476,7 @@ async def rollback_strategy(
 
 
 class DecayCheckIn(AionModel):
+    mode: Literal["PAPER", "TESTNET", "MAINNET"] = "PAPER"
     expected_version_id: uuid.UUID | None = None
     evaluation_window: str | None = Field(default=None, max_length=128)
     use_ledger_metrics: bool = True
@@ -502,7 +503,7 @@ async def check_strategy_decay(
         enforce_strategy_decay_governance,
     )
 
-    strategy = await _get_strategy(db, strategy_id, user)
+    strategy = await _get_strategy(db, strategy_id, user, lock=True)
     policy = await db.scalar(
         select(RiskPolicy)
         .where(RiskPolicy.user_id == strategy.user_id, RiskPolicy.is_active.is_(True))
@@ -513,10 +514,13 @@ async def check_strategy_decay(
     loss_limit = int(policy.max_consecutive_losses) if policy is not None else 5
 
     ledger_metrics = (
-        await collect_strategy_ledger_metrics(db, strategy_id=strategy.id, user_id=strategy.user_id)
+        await collect_strategy_ledger_metrics(db, strategy_id=strategy.id, user_id=strategy.user_id, mode=payload.mode)
         if payload.use_ledger_metrics
         else None
     )
+    if ledger_metrics is None and payload.use_ledger_metrics:
+        return {"status": "PENDING_EVIDENCE", "action": "NONE", "state": strategy.state,
+                "mode": payload.mode, "active_version_id": strategy.active_version_id, "evidence_source": "ledger"}
     if ledger_metrics is not None:
         effective_metrics = ledger_metrics
         evidence_source = "ledger"

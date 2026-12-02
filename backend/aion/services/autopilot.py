@@ -649,6 +649,7 @@ async def _analyze_symbol(
             return False
         intent = TradeIntent(
             intent_key=f"auto-{run_id}",
+            strategy_version_id=getattr(result, "strategy_version_id", None),
             run_id=run_id,
             strategy_id=strategy_id,
             symbol=candidate.symbol,

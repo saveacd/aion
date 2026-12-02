@@ -373,6 +373,7 @@ class PaperBroker:
 
         outcome = TradeOutcome(
             mode="PAPER",
+            strategy_version_id=intent.strategy_version_id if intent else None,
             user_id=position.user_id,
             intent_id=position.intent_id,
             run_id=intent.run_id if intent else None,

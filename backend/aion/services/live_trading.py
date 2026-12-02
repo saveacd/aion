@@ -1280,6 +1280,7 @@ async def _record_live_close(
         if msg is not None:
             regime = str((msg.structured or {}).get("regime") or "")[:32] or None
     db.add(TradeOutcome(
+        strategy_version_id=intent.strategy_version_id if intent else None,
         mode=position.mode,
         user_id=position.user_id, intent_id=position.intent_id, run_id=intent.run_id if intent else None,
         strategy_id=intent.strategy_id if intent else None, symbol=position.symbol,

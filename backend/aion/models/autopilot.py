@@ -154,6 +154,7 @@ class TradeOutcome(OwnedMixin, UUIDPrimaryKey, CreatedAt, Base):
         PGUUID(as_uuid=True), ForeignKey("trade_intents.id", ondelete="SET NULL")
     )
     run_id: Mapped[uuid.UUID | None] = mapped_column(PGUUID(as_uuid=True))
+    strategy_version_id: Mapped[uuid.UUID | None] = mapped_column(PGUUID(as_uuid=True))
     strategy_id: Mapped[uuid.UUID | None] = mapped_column(PGUUID(as_uuid=True))
     symbol: Mapped[str] = mapped_column(String(32), nullable=False)
     position_side: Mapped[str] = mapped_column(String(8), nullable=False)

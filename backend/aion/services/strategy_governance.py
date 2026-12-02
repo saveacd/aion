@@ -30,7 +30,10 @@ def validate_strategy_approval(assumptions: dict[str, Any], policy: Any) -> dict
 
     def number(key: str) -> Decimal | None:
         try:
-            return Decimal(str(assumptions[key]))
+            value = Decimal(str(assumptions[key]))
+            if not value.is_finite():
+                raise ValueError("non-finite approval metric")
+            return value
         except (KeyError, InvalidOperation, TypeError, ValueError):
             failures.append(f"MISSING_OR_INVALID_{key.upper()}")
             return None
@@ -64,7 +67,10 @@ def validate_strategy_approval(assumptions: dict[str, Any], policy: Any) -> dict
 
     if "pbo" in assumptions and assumptions["pbo"] is not None:
         try:
-            if Decimal(str(assumptions["pbo"])) > Decimal("0.50"):
+            pbo = Decimal(str(assumptions["pbo"]))
+            if not pbo.is_finite() or pbo < 0:
+                raise ValueError("invalid PBO")
+            if pbo > Decimal("0.50"):
                 failures.append("PBO_EXCEEDS_APPROVAL_LIMIT")
         except (InvalidOperation, TypeError, ValueError):
             failures.append("INVALID_PBO_EVIDENCE")
@@ -104,68 +110,52 @@ async def collect_strategy_ledger_metrics(
     *,
     strategy_id: uuid.UUID,
     user_id: uuid.UUID,
+    mode: str = "PAPER",
 ) -> dict[str, Any] | None:
     """Compute rolling decay metrics from persisted ledger outcomes (A03)."""
     from aion.models.autopilot import TradeOutcome
-    from aion.models.research import PaperStrategySession, PaperTradeRecord, StrategyCandidate
-
-    # 1. Check PAPER sessions linked to candidates for this user/strategy name
+    from aion.models.research import PaperStrategySession, PaperTradeRecord
     from aion.models.trading import Strategy
 
     strategy = await db.get(Strategy, strategy_id)
-    if strategy is None or strategy.user_id != user_id:
+    if strategy is None or strategy.user_id != user_id or strategy.active_version_id is None:
         return None
 
-    pnls: list[float] = []
-    max_dd_pct = 0.0
-    cand_ids = (
-        await db.execute(
-            select(StrategyCandidate.id).where(
-                StrategyCandidate.user_id == user_id,
-                StrategyCandidate.name == strategy.name,
-            )
-        )
-    ).scalars().all()
-    if cand_ids:
-        sessions = (
-            await db.execute(
-                select(PaperStrategySession).where(
-                    PaperStrategySession.user_id == user_id,
-                    PaperStrategySession.candidate_id.in_(cand_ids),
-                )
-            )
-        ).scalars().all()
-        session_ids = [s.id for s in sessions]
-        for s in sessions:
-            m = s.metrics or {}
+    # Explicit version links are authoritative. Candidate names can change and
+    # multiple candidates can share a name within one account.
+    sessions = (await db.scalars(select(PaperStrategySession).where(
+        PaperStrategySession.user_id == user_id,
+        PaperStrategySession.strategy_version_id == strategy.active_version_id,
+    ))).all() if mode == "PAPER" else []
+    max_dd_pct = None
+    for session in sessions:
+        raw_dd = (session.metrics or {}).get("max_drawdown_pct")
+        if raw_dd is not None:
             with contextlib.suppress(TypeError, ValueError):
-                max_dd_pct = max(max_dd_pct, float(m.get("max_drawdown_pct", 0.0)))
-        if session_ids:
-            trades = (
-                await db.execute(
-                    select(PaperTradeRecord)
-                    .where(
-                        PaperTradeRecord.user_id == user_id,
-                        PaperTradeRecord.session_id.in_(session_ids),
-                        PaperTradeRecord.status == "CLOSED",
-                    )
-                    .order_by(PaperTradeRecord.closed_at.asc())
-                )
-            ).scalars().all()
-            pnls.extend(float(t.pnl) for t in trades if t.pnl is not None)
+                value = float(raw_dd)
+                if math.isfinite(value) and value >= 0:
+                    max_dd_pct = max(max_dd_pct or 0.0, value)
 
-    # 2. Fallback/augment with TradeOutcome rows if no PAPER trades exist
+    pnls: list[float] = []
+    if sessions:
+        latest = await db.scalars(
+            select(PaperTradeRecord.pnl).where(
+                PaperTradeRecord.user_id == user_id,
+                PaperTradeRecord.session_id.in_([session.id for session in sessions]),
+                PaperTradeRecord.status == "CLOSED", PaperTradeRecord.pnl.is_not(None),
+            ).order_by(PaperTradeRecord.closed_at.desc(), PaperTradeRecord.id.desc()).limit(200)
+        )
+        pnls = [float(pnl) for pnl in reversed(latest.all())]
     if not pnls:
-        outcomes = (
-            await db.execute(
-                select(TradeOutcome)
-                .where(TradeOutcome.user_id == user_id)
-                .order_by(TradeOutcome.closed_at.asc())
-                .limit(200)
-            )
-        ).scalars().all()
-        pnls.extend(float(o.realized_pnl) for o in outcomes if o.realized_pnl is not None)
-
+        latest = await db.scalars(
+            select(TradeOutcome.pnl_usd).where(
+                TradeOutcome.user_id == user_id,
+                TradeOutcome.strategy_id == strategy_id,
+                TradeOutcome.strategy_version_id == strategy.active_version_id,
+                TradeOutcome.mode == mode,
+            ).order_by(TradeOutcome.closed_at.desc(), TradeOutcome.id.desc()).limit(200)
+        )
+        pnls = [float(pnl) for pnl in reversed(latest.all())]
     if not pnls:
         return None
 
@@ -184,6 +174,8 @@ async def collect_strategy_ledger_metrics(
             rolling_sharpe = (mu / sd) * math.sqrt(len(pnls))
 
     return {
+        "mode": mode,
+        "strategy_version_id": str(strategy.active_version_id),
         "max_drawdown_pct": max_dd_pct,
         "consecutive_losses": consecutive_losses,
         "rolling_sharpe": rolling_sharpe,

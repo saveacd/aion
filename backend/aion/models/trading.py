@@ -113,6 +113,7 @@ class TradeIntent(OwnedMixin, UUIDPrimaryKey, CreatedAt, Base):
     run_id: Mapped[uuid.UUID | None] = mapped_column(
         PGUUID(as_uuid=True), ForeignKey("agent_runs.id", ondelete="SET NULL")
     )
+    strategy_version_id: Mapped[uuid.UUID | None] = mapped_column(PGUUID(as_uuid=True))
     strategy_id: Mapped[uuid.UUID | None] = mapped_column(PGUUID(as_uuid=True))
     strategy_version: Mapped[int | None] = mapped_column(Integer)
 

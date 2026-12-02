@@ -284,7 +284,7 @@ async def test_decay_governance_rolls_back_to_prior_approved_version_or_suspends
     decay_1 = await client.post(
         f"/api/v1/strategies/{strat_id}/decay-check",
         headers=auth_headers,
-        json={"max_drawdown_pct": 19.0, "trades": 20},
+        json={"use_ledger_metrics": False, "max_drawdown_pct": 19.0, "trades": 20},
     )
     assert decay_1.status_code == 200, decay_1.text
     assert decay_1.json()["action"] == "SUSPENDED_NO_FALLBACK_VERSION"
@@ -340,7 +340,7 @@ async def test_decay_governance_rolls_back_to_prior_approved_version_or_suspends
     decay_2 = await client.post(
         f"/api/v1/strategies/{sid2}/decay-check",
         headers=auth_headers,
-        json={"consecutive_losses": 6, "trades": 22},
+        json={"use_ledger_metrics": False, "consecutive_losses": 6, "trades": 22},
     )
     assert decay_2.status_code == 200, decay_2.text
     body2 = decay_2.json()

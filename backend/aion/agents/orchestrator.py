@@ -52,6 +52,8 @@ class OrchestratorResult:
     adversarial_verdict: str | None = None
     order_action: TradingOrderAction | None = None
 
+    strategy_version_id: uuid.UUID | None = None
+
     @property
     def is_trade(self) -> bool:
         return self.decision == Decision.TRADE.value

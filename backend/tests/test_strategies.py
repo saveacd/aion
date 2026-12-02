@@ -123,3 +123,42 @@ async def test_unknown_strategy_is_404(client, auth_headers):
         headers=auth_headers,
     )
     assert response.status_code == 404
+
+
+async def test_decay_uses_latest_200_outcomes_of_selected_version_and_mode(client, auth_headers, admin_user, db_session):
+    import datetime as dt
+    import uuid
+
+    from aion.models import Strategy, StrategyVersion, TradeOutcome
+    from aion.models.base import utcnow
+    from aion.services.strategy_governance import collect_strategy_ledger_metrics
+
+    strategy = Strategy(name="version-bound", user_id=admin_user.id)
+    db_session.add(strategy)
+    await db_session.flush()
+    version = StrategyVersion(strategy_id=strategy.id, version=1)
+    db_session.add(version)
+    await db_session.flush()
+    strategy.active_version_id = version.id
+    await db_session.commit()
+
+    url = f"/api/v1/strategies/{strategy.id}/decay-check"
+    response = await client.post(url, json={"consecutive_losses": 99}, headers=auth_headers)
+    assert response.json()["status"] == "PENDING_EVIDENCE"
+    now = utcnow()
+    for idx in range(205):
+        mode = "TESTNET" if idx == 202 else "PAPER"
+        saved_version = uuid.uuid4() if idx == 203 else version.id
+        saved_strategy = uuid.uuid4() if idx == 204 else strategy.id
+        pnl = -1 if idx < 201 else 1
+        db_session.add(TradeOutcome(
+            mode=mode, user_id=admin_user.id, strategy_id=saved_strategy, strategy_version_id=saved_version,
+            symbol="BTCUSDT", position_side="LONG", quantity=1, entry_price=2, exit_price=2+pnl,
+            pnl_usd=pnl, exit_reason="MANUAL", opened_at=now, closed_at=now+dt.timedelta(seconds=idx),
+        ))
+    await db_session.flush()
+    args = {"db": db_session, "strategy_id": strategy.id, "user_id": admin_user.id}
+    paper = await collect_strategy_ledger_metrics(**args)
+    assert (paper["trades"], paper["consecutive_losses"], paper["realized_pnl"]) == (200, 0, -198)
+    live = await collect_strategy_ledger_metrics(**args, mode="TESTNET")
+    assert live["trades"] == 1 and live["realized_pnl"] == 1

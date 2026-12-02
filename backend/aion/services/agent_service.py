@@ -761,7 +761,7 @@ async def run_analysis(
 
     read_trading_tools = partial(read_tools, user_id) if user_id is not None and mode in LIVE_MODES else None
     try:
-        return await asyncio.wait_for(
+        result = await asyncio.wait_for(
             orchestrator.analyze(
                 ctx, shared_research=market_research["conclusions"],
                 read_trading_tools=read_trading_tools,
@@ -769,6 +769,10 @@ async def run_analysis(
             ),
             timeout=max(timeout_seconds, 30),
         )
+        version_id = (inputs.get("strategy") or {}).get("version_id")
+        if version_id is not None:
+            result.strategy_version_id = uuid.UUID(version_id)
+        return result
     except TimeoutError:
         await DbRunRecorder(session_factory).finish_run(
             run_id=run_id, verdict="NO_TRADE", confidence=None,
