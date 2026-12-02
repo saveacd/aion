@@ -278,3 +278,54 @@ async def test_closed_loop_respects_global_pause_and_reports_same_halt_in_status
     assert result.json()["status"] == "HALTED_SAFETY_GATE"
     assert "AI_PAUSED" in result.json()["halt_reasons"]
     assert result.json()["attribution"] is None
+
+
+@pytest.mark.asyncio(loop_scope="session")
+async def test_closed_loop_schedules_one_replayable_research_task_per_closed_bar(client, auth_headers, settings):
+    from test_factor_discovery_v216 import candles
+
+    from aion.core.db import get_sessionmaker
+    from aion.models import MarketSnapshot, TradingControlState
+    from aion.services.research_worker import process_one
+
+    factory = get_sessionmaker()
+    now = dt.datetime.now(dt.UTC)
+    rows = candles(480)
+    shift = now - dt.timedelta(minutes=2) - rows[-1].close_time
+    for row in rows:
+        row.open_time += shift
+        row.close_time += shift
+    async with factory() as db:
+        db.add_all(rows)
+        db.add(MarketSnapshot(symbol="BTCUSDT", captured_at=now, last_price=100))
+        await db.commit()
+
+    tick_path = "/api/v1/system/autonomous-loop/tick"
+    payload = {"symbol": "BTCUSDT", "interval": "15m", "horizon_bars": 2, "run_attribution": False}
+    first = await client.post(tick_path, headers=auth_headers, json=payload)
+    assert first.status_code == 200, first.text
+    queued = first.json()["market_research_task"]
+    assert queued["status"] == "QUEUED"
+
+    again = await client.post(tick_path, headers=auth_headers, json=payload)
+    assert again.status_code == 200, again.text
+    assert again.json()["market_research_task"] == {"status": "ALREADY_SCHEDULED", "id": queued["id"]}
+
+    async with factory() as db:
+        control = TradingControlState(id=1, pause_ai=True)
+        db.add(control)
+        await db.commit()
+        assert await process_one(factory, settings) is False
+        control.pause_ai = False
+        await db.commit()
+    assert await process_one(factory, settings)
+
+    task_path = f"/api/v1/factors/research/tasks/{queued['id']}"
+    result = await client.get(task_path, headers=auth_headers)
+    assert result.status_code == 200, result.text
+    body = result.json()
+    assert body["status"] == "SUCCEEDED", body["error"]
+    assert body["result"]["trigger"] == "autonomous_market_observation"
+    replay = await client.post(f"{task_path}/replay", headers=auth_headers)
+    assert replay.status_code == 200, replay.text
+    assert replay.json()["match"] is True

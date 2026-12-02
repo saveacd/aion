@@ -26,6 +26,7 @@ async def _log(db: AsyncSession, task: FactorResearchTask, event: str, message: 
 
 async def process_one(session_factory: async_sessionmaker, settings) -> bool:
     """Claim and process at most one queued task. Returns whether work was found."""
+    from aion.models import TradingControlState
     from aion.quant.datasets import restore_candles
     from aion.quant.factor_discovery import discover, discover_extended
     from aion.services.agent_service import (
@@ -37,6 +38,9 @@ async def process_one(session_factory: async_sessionmaker, settings) -> bool:
     from aion.services.market_research import research_symbols
 
     async with session_factory() as db:
+        control = await db.get(TradingControlState, 1)
+        if control is not None and (control.pause_ai or control.emergency_stop):
+            return False
         task = await db.scalar(
             select(FactorResearchTask).where(FactorResearchTask.status == "QUEUED")
             .order_by(FactorResearchTask.created_at.asc()).with_for_update(skip_locked=True).limit(1)
@@ -50,19 +54,16 @@ async def process_one(session_factory: async_sessionmaker, settings) -> bool:
         task.error = None
         dataset = task.result.get("dataset")
         peers = task.result.get("peer_datasets")
-        if dataset is None and task.user_id is not None:
-            dataset = await freeze_research_dataset(db, task.symbol, task.interval, task.started_at)
-        if peers is None and dataset is not None:
-            cutoff = dt.datetime.fromisoformat(dataset["as_of"])
-            cohort = [symbol for symbol in research_symbols(settings) if symbol != task.symbol][:2]
-            peers = {}
-            for symbol in cohort:
-                peers[symbol] = await freeze_research_dataset(db, symbol, task.interval, cutoff)
-        task.result = {**task.result, "dataset": dataset, "peer_datasets": peers}
+        snapshot_cutoff = task.started_at
         await _log(db, task, "TASK_STARTED", "Factor research task claimed.")
         await db.commit()
         task_id, user_id = task.id, task.user_id
         symbol, interval, horizon = task.symbol, task.interval, task.horizon_bars
+        provenance = {
+            key: task.result[key] for key in (
+                "trigger", "evidence_hash", "target_lab", "regime", "mode", "strategy_ref", "research_budget_mode"
+            ) if key in task.result
+        }
 
     if user_id is None:
         async with session_factory() as db:
@@ -74,8 +75,21 @@ async def process_one(session_factory: async_sessionmaker, settings) -> bool:
         return True
 
     try:
-        if dataset is None:
-            raise RuntimeError("research task did not capture a dataset")
+        if dataset is None or peers is None:
+            async with session_factory() as db:
+                if dataset is None:
+                    dataset = await freeze_research_dataset(db, symbol, interval, snapshot_cutoff)
+                if peers is None:
+                    cutoff = dt.datetime.fromisoformat(dataset["as_of"])
+                    cohort = [peer for peer in research_symbols(settings) if peer != symbol][:2]
+                    peers = {
+                        peer: await freeze_research_dataset(db, peer, interval, cutoff) for peer in cohort
+                    }
+                row = await db.get(FactorResearchTask, task_id, with_for_update=True)
+                if row is None:
+                    return True
+                row.result = {**row.result, "dataset": dataset, "peer_datasets": peers}
+                await db.commit()
         has_micro = any(
             any(k in bar for k in ("orderbook_imbalance", "taker_flow_imbalance", "long_short_ratio", "liquidation_imbalance"))
             for bar in dataset.get("bars", ())
@@ -89,6 +103,7 @@ async def process_one(session_factory: async_sessionmaker, settings) -> bool:
             extended_discovery = await asyncio.to_thread(discover_extended, dataset, horizon)
         peers = peers or {}
         report = {
+            **provenance,
             "dataset": dataset,
             "peer_datasets": peers,
             "discovery": discovery,
@@ -111,7 +126,10 @@ async def process_one(session_factory: async_sessionmaker, settings) -> bool:
                 await db.commit()
 
             provider_config = await resolve_provider_config(db, user_id)
-            if provider_config is not None and dataset["quality"]["eligible"]:
+            if (
+                provider_config is not None and dataset["quality"]["eligible"]
+                and provenance.get("research_budget_mode") != "ECONOMICAL_ONLY"
+            ):
                 gateway = build_gateway(settings, session_factory, provider_config)
                 legacy = await asyncio.wait_for(
                     run_factor_research(
@@ -461,10 +479,7 @@ async def run_forever(session_factory: async_sessionmaker, settings, poll_second
                                 logger.info("scheduled %s daily factor research task(s)", created)
                 last_schedule = now
             async with distributed_lock("worker:factor-research", ttl_seconds=900, wait_seconds=0) as acquired:
-                if acquired:
-                    did_work = await process_one(session_factory, settings)
-                    if did_work:
-                        continue
+                did_work = acquired and await process_one(session_factory, settings)
             if now - last_paper_cycle >= 30:
                 async with distributed_lock("worker:paper-observer", ttl_seconds=120, wait_seconds=0) as paper_lock:
                     if paper_lock:
@@ -473,6 +488,8 @@ async def run_forever(session_factory: async_sessionmaker, settings, poll_second
                         if advanced:
                             logger.info("advanced %s PAPER observation session(s)", advanced)
                 last_paper_cycle = now
+            if did_work:
+                continue
         except asyncio.CancelledError:
             raise
         except Exception:

@@ -137,3 +137,25 @@ async def test_microstructure_task_can_be_persisted_and_replayed(client, auth_he
     assert replay.status_code == 200, replay.text
     assert replay.json()["algorithm_version"] == EXTENDED_VERSION
     assert replay.json()["match"]
+
+
+@pytest.mark.asyncio(loop_scope="session")
+async def test_snapshot_failure_does_not_wedge_worker_queue(client, auth_headers, settings, monkeypatch):
+    from aion.services import factor_service
+
+    path = "/api/v1/factors/research/tasks"
+    queued = await client.post(path, headers=auth_headers, json={"symbol": "BTCUSDT", "horizon_bars": 2})
+    assert queued.status_code == 202, queued.text
+
+    async def failed_snapshot(*args, **kwargs):
+        raise OSError("simulated snapshot failure")
+
+    monkeypatch.setattr(factor_service, "freeze_research_dataset", failed_snapshot)
+    factory = get_sessionmaker()
+    for _ in range(3):
+        assert await process_one(factory, settings) is True
+    assert await process_one(factory, settings) is False
+
+    task = (await client.get(f"{path}/{queued.json()['id']}", headers=auth_headers)).json()
+    assert task["status"] == "FAILED"
+    assert task["attempts"] == 3

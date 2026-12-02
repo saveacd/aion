@@ -29,6 +29,7 @@ from aion.core.config import Settings
 from aion.core.redis import distributed_lock
 from aion.gateway.router import DynamicModelRouter
 from aion.models import SystemSetting, TradingControlState
+from aion.models.research import FactorResearchTask
 
 logger = logging.getLogger(__name__)
 LAB_CONTRIBUTION_SETTING_KEY = "v3_lab_contributions"
@@ -241,6 +242,44 @@ async def assess_closed_loop_readiness(
     }
 
 
+async def _enqueue_market_research(
+    db: AsyncSession, *, user_id: uuid.UUID, dataset: dict, peer_datasets: dict[str, dict],
+    horizon_bars: int, budget_mode: str, now: dt.datetime,
+) -> tuple[str, str | None]:
+    """Persist one research run for each fresh closed bar without reusing arena selections."""
+    from aion.quant.datasets import INTERVAL_SECONDS
+
+    bars = dataset["bars"]
+    cutoff = len(bars) * 7 // 10
+    if len(range(0, cutoff - horizon_bars, horizon_bars)) < 25 or len(
+        range(cutoff, len(bars) - horizon_bars, horizon_bars)
+    ) < 15:
+        return "INSUFFICIENT_RESEARCH_SAMPLE", None
+    interval = dataset["interval"]
+    symbol = dataset["symbol"]
+    last_close = dt.datetime.fromisoformat(bars[-1]["end"])
+    if not dt.timedelta(0) <= now - last_close <= dt.timedelta(seconds=2 * INTERVAL_SECONDS[interval]):
+        return "WAITING_FOR_FRESH_CANDLE", None
+
+    key = f"market-research:{symbol}:{interval}:{horizon_bars}:{last_close.isoformat()}"
+    stmt = pg_insert(FactorResearchTask).values(
+        user_id=user_id, symbol=symbol, interval=interval, horizon_bars=horizon_bars,
+        idempotency_key=key, status="QUEUED", result={
+            "trigger": "autonomous_market_observation",
+            "research_budget_mode": budget_mode,
+            "dataset": dataset,
+            "peer_datasets": peer_datasets,
+        },
+    ).on_conflict_do_nothing(constraint="uq_factor_research_task_idempotency").returning(FactorResearchTask.id)
+    task_id = await db.scalar(stmt)
+    if task_id is not None:
+        return "QUEUED", str(task_id)
+    task_id = await db.scalar(select(FactorResearchTask.id).where(
+        FactorResearchTask.user_id == user_id, FactorResearchTask.idempotency_key == key,
+    ))
+    return "ALREADY_SCHEDULED", str(task_id) if task_id is not None else None
+
+
 async def run_autonomous_closed_loop_tick(
     db: AsyncSession,
     *,
@@ -323,8 +362,8 @@ async def run_autonomous_closed_loop_tick(
     # Stage 2: Blind Multi-Lab Research with Peer Replication & Lineage Recording
     arena_report: dict[str, Any] | None = None
     lineage_counts: dict[str, int] | None = None
+    peer_datasets: dict[str, dict[str, Any]] = {}
     if run_arena:
-        peer_datasets: dict[str, dict[str, Any]] = {}
         cohort = [s for s in research_symbols(settings) if s != sym][:2]
         for peer_sym in cohort:
             peer_ds = await freeze_research_dataset(db, peer_sym, interval, now)
@@ -369,9 +408,17 @@ async def run_autonomous_closed_loop_tick(
         daily_budget_usd=daily_budget,
     )
 
+    task_status, task_id = "NOT_REQUESTED", None
+    if run_arena:
+        task_status, task_id = await _enqueue_market_research(
+            db, user_id=user_id, dataset=dataset, peer_datasets=peer_datasets, horizon_bars=horizon_bars,
+            budget_mode=resource_plan["budget_mode"], now=now,
+        )
+
     await db.commit()
     return {
         "status": "COMPLETED",
+        "market_research_task": {"status": task_status, "id": task_id},
         "symbol": sym,
         "interval": interval,
         "venue_id": venue_id,

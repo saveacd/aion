@@ -1488,7 +1488,8 @@ async function triggerAutonomousLoopTick() {
   try {
     const res = await api("/system/autonomous-loop/tick", {method:"POST", body:JSON.stringify({symbol:"BTCUSDT", interval:"15m"})});
     const reasons = (res.halt_reasons || []).join("、");
-    state.message = `状态：${res.status} · 盲测通过：${res.arena?.validated_count ?? 0} · 归因立项：${(res.attribution?.spawned_task_ids || []).length}${reasons ? " · 暂停原因：" + reasons : ""}`;
+    const marketTask = res.market_research_task?.status;
+    state.message = `状态：${res.status} · 盲测通过：${res.arena?.validated_count ?? 0} · 归因立项：${(res.attribution?.spawned_task_ids || []).length}${marketTask ? " · 行情研究：" + marketTask : ""}${reasons ? " · 暂停原因：" + reasons : ""}`;
   } catch (e) {
     state.message = "失败：" + e.message;
   } finally {
