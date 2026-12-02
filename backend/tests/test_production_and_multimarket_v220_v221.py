@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import datetime as dt
 from decimal import Decimal
 
 import pytest
@@ -28,11 +29,18 @@ def test_prometheus_formatting_and_host_metrics() -> None:
     assert host["memory_rss_bytes"] > 0
     assert 0.0 <= host["disk_used_ratio"] <= 1.0
 
-    text = format_prometheus_exposition({"orders_total": 12, "order_rejection_rate": 0.125, **host})
+    text = format_prometheus_exposition({
+        "orders_total": 12,
+        "order_rejection_rate": 0.125,
+        "market_staleness_by_symbol": {'BTC"USDT': 5.0},
+        **host,
+    })
     assert "aion_up 1" in text
+    assert "aion_business_metrics_up 1" in text
     assert "# TYPE aion_orders_total gauge" in text
     assert "aion_orders_total 12" in text
     assert "aion_order_rejection_rate 0.125" in text
+    assert r'aion_market_snapshot_age_seconds{symbol="BTC\"USDT"} 5.0' in text
 
 
 def test_production_alert_rules_cover_all_critical_and_warn_slos() -> None:
@@ -169,6 +177,8 @@ async def test_metrics_and_system_v220_v221_endpoints(client, auth_headers, monk
     monkeypatch.setenv("AION_METRICS_TOKEN", "secret-prom-token")
     r_wrong = await client.get("/metrics", headers={"X-Metrics-Token": "wrong"})
     assert r_wrong.status_code == 404
+    r_wrong_bearer = await client.get("/metrics", headers={"Authorization": "Bearer wrong"})
+    assert r_wrong_bearer.status_code == 404
 
     r_ok = await client.get("/metrics", headers={"X-Metrics-Token": "secret-prom-token"})
     assert r_ok.status_code == 200
@@ -176,6 +186,12 @@ async def test_metrics_and_system_v220_v221_endpoints(client, auth_headers, monk
     assert "aion_order_rejection_rate" in r_ok.text
     assert "aion_order_slippage_bps_mean" in r_ok.text
     assert "aion_live_positions_unprotected" in r_ok.text
+
+    r_bearer = await client.get("/metrics", headers={"Authorization": "Bearer secret-prom-token"})
+    assert r_bearer.status_code == 200
+    assert "version=0.0.4" in r_bearer.headers["content-type"]
+    assert "aion_business_metrics_up 1" in r_bearer.text
+    assert 'aion_production_alert_active{code="STALE_MARKET_FEED",severity="CRITICAL"} 1' in r_bearer.text
 
     obs = await client.get("/api/v1/system/observability", headers=auth_headers)
     assert obs.status_code == 200
@@ -257,3 +273,48 @@ async def test_budget_api_conserves_daily_loss_across_concurrent_first_reservati
     assert all(response.status_code == 200 for response in responses)
     assert sum(Decimal(response.json()["total_allocated_daily_loss_usd"]) for response in responses) == 10
     assert sum(Decimal(response.json()["total_allocated_exposure_usd"]) for response in responses) <= 100
+
+
+@pytest.mark.asyncio(loop_scope="session")
+async def test_monitoring_counts_only_complete_aligned_candles(db_session, settings):
+    from aion.models.market import MarketCandle, MarketSnapshot
+    from aion.services.observability import production_observability
+
+    now = dt.datetime.now(dt.UTC)
+    # The middle of the observed window also works across a quarter-hour boundary.
+    opened = dt.datetime.fromtimestamp(int(now.timestamp()) // 900 * 900 - 12 * 3600, dt.UTC)
+    for offset, final in ((0, True), (1, True), (900, False), (-2 * 86400, True)):
+        start = opened + dt.timedelta(seconds=offset)
+        db_session.add(MarketCandle(
+            symbol="BTCUSDT", interval="15m", open_time=start,
+            close_time=start + dt.timedelta(minutes=15), is_final=final,
+            open=1, high=1, low=1, close=1, volume=1, quote_volume=1,
+        ))
+    db_session.add(MarketSnapshot(symbol="BTCUSDT", captured_at=now, last_price=1))
+    await db_session.flush()
+    metrics, alerts = await production_observability(db_session, settings)
+    gaps = metrics["market_candle_gap_ratio_24h_by_symbol"]
+    assert gaps["BTCUSDT"] == pytest.approx(95 / 96)
+    assert gaps["ETHUSDT"] == 1
+    feed = next(alert for alert in alerts if alert["code"] == "STALE_MARKET_FEED")
+    assert "ETHUSDT" in feed["missing_symbols"]
+    assert "BTCUSDT" not in feed["missing_symbols"]
+
+
+@pytest.mark.asyncio(loop_scope="session")
+async def test_metrics_collection_outage_then_recovery(client, monkeypatch):
+    async def unavailable(*args):
+        raise RuntimeError("internal diagnostic detail")
+
+    monkeypatch.setenv("AION_METRICS_TOKEN", "drill-token")
+    headers = {"Authorization": "Bearer drill-token"}
+    with monkeypatch.context() as patch:
+        patch.setattr("aion.services.observability.production_observability", unavailable)
+        outage = await client.get("/metrics", headers=headers)
+    assert outage.status_code == 200
+    assert "aion_up 1" in outage.text
+    assert "aion_business_metrics_up 0" in outage.text
+    assert "internal diagnostic detail" not in outage.text
+    assert "aion_orders_total" not in outage.text
+    restored = await client.get("/metrics", headers=headers)
+    assert "aion_business_metrics_up 1" in restored.text

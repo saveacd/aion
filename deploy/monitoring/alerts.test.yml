@@ -1,0 +1,63 @@
+rule_files:
+  - alerts.yml
+
+evaluation_interval: 15s
+
+tests:
+  - interval: 15s
+    input_series:
+      - series: 'up{instance="backend:8000",job="aion"}'
+        values: '1+0x8 0+0x4'
+      - series: 'aion_business_metrics_up{instance="backend:8000",job="aion"}'
+        values: '1 0+0x4 1+0x2 stale'
+      - series: 'aion_production_alert_active{code="UNPROTECTED_LIVE_POSITION",instance="backend:8000",job="aion",severity="CRITICAL"}'
+        values: '1+0x2 stale'
+      - series: 'aion_production_alert_active{code="MARKET_CANDLE_GAPS",instance="backend:8000",job="aion",severity="WARN"}'
+        values: '1+0x8 stale'
+    alert_rule_test:
+      - eval_time: 15s
+        alertname: AionCriticalBusinessAlert
+      - eval_time: 30s
+        alertname: AionCriticalBusinessAlert
+        exp_alerts:
+          - exp_labels:
+              code: UNPROTECTED_LIVE_POSITION
+              instance: backend:8000
+              job: aion
+              severity: CRITICAL
+            exp_annotations:
+              summary: "AION critical alert UNPROTECTED_LIVE_POSITION"
+      - eval_time: 1m
+        alertname: AionBusinessMetricsUnavailable
+      - eval_time: 1m15s
+        alertname: AionBusinessMetricsUnavailable
+        exp_alerts:
+          - exp_labels:
+              instance: backend:8000
+              job: aion
+              severity: CRITICAL
+            exp_annotations:
+              summary: "AION cannot collect business metrics"
+      - eval_time: 1m30s
+        alertname: AionBusinessMetricsUnavailable
+      - eval_time: 1m45s
+        alertname: AionBusinessWarning
+      - eval_time: 2m
+        alertname: AionBusinessWarning
+        exp_alerts:
+          - exp_labels:
+              code: MARKET_CANDLE_GAPS
+              instance: backend:8000
+              job: aion
+              severity: WARN
+            exp_annotations:
+              summary: "AION warning MARKET_CANDLE_GAPS"
+      - eval_time: 3m15s
+        alertname: AionExporterUnreachable
+        exp_alerts:
+          - exp_labels:
+              instance: backend:8000
+              job: aion
+              severity: CRITICAL
+            exp_annotations:
+              summary: "AION metrics endpoint is unreachable"

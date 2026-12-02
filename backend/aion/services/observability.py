@@ -9,12 +9,18 @@ import datetime as dt
 import os
 import resource
 import shutil
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from decimal import Decimal
 from typing import Any
 
-from sqlalchemy import func, select
+from sqlalchemy import func, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
+
+from aion.core.config import Settings
+from aion.quant.datasets import INTERVAL_SECONDS
+
+MONITORED_INTERVAL = "15m"
+MARKET_GAP_SLOTS = 96
 
 
 def collect_host_resource_metrics() -> dict[str, float]:
@@ -36,7 +42,9 @@ def collect_host_resource_metrics() -> dict[str, float]:
     }
 
 
-async def collect_business_metrics(db: AsyncSession) -> dict[str, Any]:
+async def collect_business_metrics(
+    db: AsyncSession, *, symbols: Sequence[str] = (),
+) -> dict[str, Any]:
     """Gather trading, market quality, protection consistency, and AI cost gauges."""
     from aion.models import (
         AutopilotConfig,
@@ -95,13 +103,20 @@ async def collect_business_metrics(db: AsyncSession) -> dict[str, Any]:
     )
 
     # Per-symbol staleness so one fresh symbol cannot mask another stale symbol (A18).
-    per_sym_rows = (
-        await db.execute(
-            select(MarketSnapshot.symbol, func.max(MarketSnapshot.captured_at)).group_by(
-                MarketSnapshot.symbol
+    if symbols:
+        # One index lookup per subscription instead of scanning the snapshot history every scrape.
+        per_sym_rows = (await db.execute(text("""
+            SELECT subscription.symbol, (
+                SELECT captured_at FROM market_snapshots
+                WHERE symbol = subscription.symbol
+                ORDER BY captured_at DESC LIMIT 1
             )
-        )
-    ).all()
+            FROM unnest(CAST(:symbols AS varchar[])) AS subscription(symbol)
+        """), {"symbols": list(symbols)})).all()
+    else:
+        per_sym_rows = (await db.execute(
+            select(MarketSnapshot.symbol, func.max(MarketSnapshot.captured_at)).group_by(MarketSnapshot.symbol)
+        )).all()
     market_staleness_by_symbol: dict[str, float] = {}
     for sym, latest_ts in per_sym_rows:
         if latest_ts is None:
@@ -180,12 +195,68 @@ async def collect_business_metrics(db: AsyncSession) -> dict[str, Any]:
     }
 
 
-def format_prometheus_exposition(metrics_map: Mapping[str, float | int]) -> str:
+async def production_observability(
+    db: AsyncSession, settings: Settings,
+) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    """Collect operator-facing metrics for the symbols subscribed by market ingest."""
+    from aion.models.market import MarketCandle
+    from aion.services.market_research import research_symbols
+
+    symbols = research_symbols(settings)
+    metrics = await collect_business_metrics(db, symbols=symbols)
+
+    # Allow two polling cycles for the most recent close to arrive. Restrict
+    # the scan to the configured instruments and indexed 24-hour candle ranges.
+    now = dt.datetime.now(dt.UTC)
+    step = INTERVAL_SECONDS[MONITORED_INTERVAL]
+    end = dt.datetime.fromtimestamp((int(now.timestamp()) - 120) // step * step, dt.UTC)
+    start = end - dt.timedelta(seconds=step * MARKET_GAP_SLOTS)
+    rows = await db.execute(
+        select(MarketCandle.symbol, func.count())
+        .where(
+            MarketCandle.symbol.in_(symbols),
+            MarketCandle.interval == MONITORED_INTERVAL,
+            MarketCandle.open_time >= start,
+            MarketCandle.open_time < end,
+            MarketCandle.close_time <= end,
+            MarketCandle.is_final.is_(True),
+            func.extract("epoch", MarketCandle.open_time) % step == 0,
+        )
+        .group_by(MarketCandle.symbol)
+    )
+    counts = {symbol: count for symbol, count in rows}
+    gaps = {
+        sym: round((MARKET_GAP_SLOTS - counts.get(sym, 0)) / MARKET_GAP_SLOTS, 6)
+        for sym in symbols
+    }
+    metrics["market_candle_gap_ratio_24h_by_symbol"] = gaps
+    metrics["market_candle_gap_ratio_24h_max"] = max(gaps.values())
+    return metrics, evaluate_production_alerts(
+        metrics,
+        expected_symbols=symbols,
+        max_staleness_seconds=settings.market_stale_seconds,
+        daily_model_budget_warn_usd=settings.model_daily_budget_usd,
+    )
+
+
+def _prometheus_label(value: str) -> str:
+    return value.replace("\\", "\\\\").replace("\n", "\\n").replace('"', '\\"')
+
+
+def format_prometheus_exposition(
+    metrics_map: Mapping[str, Any],
+    *,
+    business_available: bool = True,
+    alerts: Sequence[Mapping[str, Any]] = (),
+) -> str:
     """Format collected business and host metrics into valid Prometheus exposition text."""
     lines: list[str] = [
         "# HELP aion_up 1 when the AION process is serving",
         "# TYPE aion_up gauge",
         "aion_up 1",
+        "# HELP aion_business_metrics_up 1 when the business metrics collection succeeded",
+        "# TYPE aion_business_metrics_up gauge",
+        f"aion_business_metrics_up {int(business_available)}",
     ]
     for key, val in sorted(metrics_map.items()):
         if isinstance(val, Mapping):
@@ -193,6 +264,21 @@ def format_prometheus_exposition(metrics_map: Mapping[str, float | int]) -> str:
         metric_name = f"aion_{key}"
         lines.append(f"# TYPE {metric_name} gauge")
         lines.append(f"{metric_name} {val}")
+    for field, metric in (
+        ("market_staleness_by_symbol", "aion_market_snapshot_age_seconds"),
+        ("market_candle_gap_ratio_24h_by_symbol", "aion_market_candle_gap_ratio_24h"),
+    ):
+        samples = metrics_map.get(field, {})
+        if samples:
+            lines.append(f"# TYPE {metric} gauge")
+            for symbol, value in sorted(samples.items()):
+                lines.append(f'{metric}{{symbol="{_prometheus_label(symbol)}"}} {value}')
+    if business_available:
+        lines.append("# TYPE aion_production_alert_active gauge")
+        for alert in alerts:
+            code = _prometheus_label(alert["code"])
+            severity = _prometheus_label(alert["severity"])
+            lines.append(f'aion_production_alert_active{{code="{code}",severity="{severity}"}} 1')
     return "\n".join(lines) + "\n"
 
 
@@ -203,6 +289,7 @@ def evaluate_production_alerts(
     max_rejection_rate: float = 0.25,
     max_slippage_bps: float = 15.0,
     daily_model_budget_warn_usd: float = 25.0,
+    expected_symbols: Sequence[str] = (),
 ) -> list[dict[str, Any]]:
     """Evaluate deterministic production SLO alert rules."""
     alerts: list[dict[str, Any]] = []
@@ -234,13 +321,24 @@ def evaluate_production_alerts(
     staleness = float(
         metrics_map.get("market_staleness_max_seconds", metrics_map.get("market_staleness_seconds", -1.0))
     )
-    by_symbol_staleness = metrics_map.get("market_staleness_by_symbol")
-    stale_symbols = (
-        [sym for sym, age in by_symbol_staleness.items() if float(age) > max_staleness_seconds]
-        if isinstance(by_symbol_staleness, Mapping)
-        else []
-    )
-    if staleness < 0:
+    by_symbol_staleness = metrics_map.get("market_staleness_by_symbol", {})
+    missing_symbols = [sym for sym in expected_symbols if sym not in by_symbol_staleness]
+    if expected_symbols:
+        by_symbol_staleness = {
+            sym: by_symbol_staleness[sym] for sym in expected_symbols if sym in by_symbol_staleness
+        }
+        staleness = max(by_symbol_staleness.values(), default=-1.0)
+    stale_symbols = [sym for sym, age in by_symbol_staleness.items() if age > max_staleness_seconds]
+    if missing_symbols:
+        alerts.append({
+            "code": "STALE_MARKET_FEED",
+            "severity": "CRITICAL",
+            "message": f"Market snapshots missing for {', '.join(missing_symbols)}.",
+            "value": staleness,
+            "missing_symbols": missing_symbols,
+            "stale_symbols": stale_symbols,
+        })
+    elif staleness < 0:
         alerts.append({
             "code": "STALE_MARKET_FEED",
             "severity": "CRITICAL",
@@ -254,6 +352,16 @@ def evaluate_production_alerts(
             "message": f"Market snapshot age {staleness:.1f}s exceeds {max_staleness_seconds:.0f}s.",
             "value": staleness,
             **({"stale_symbols": stale_symbols} if stale_symbols else {}),
+        })
+
+    market_gaps = metrics_map.get("market_candle_gap_ratio_24h_by_symbol", {})
+    gapped_symbols = [sym for sym, gap in market_gaps.items() if gap >= 0.05]
+    if gapped_symbols:
+        alerts.append({
+            "code": "MARKET_CANDLE_GAPS",
+            "severity": "WARN",
+            "message": f"At least 5% of the most recent 24h of 15m candles are missing for {', '.join(gapped_symbols)}.",
+            "value": max(market_gaps.values()),
         })
 
     # Prefer rolling 24h order window when available (A18).

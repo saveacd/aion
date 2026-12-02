@@ -6,6 +6,7 @@ import asyncio
 import contextlib
 import datetime as dt
 import os
+import secrets
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -30,6 +31,7 @@ from aion.core.redis import close_client, init_client
 from aion.core.redis import ping as redis_ping
 
 logger = get_logger(__name__)
+PROMETHEUS_CONTENT_TYPE = "text/plain; version=0.0.4"
 
 _HTTP_STATUS_CODES = {
     400: "VALIDATION_ERROR",
@@ -279,25 +281,30 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         """Business & host Prometheus exposition (PHASE 07 — v2.20).
 
         Disabled by default: set ``AION_METRICS_TOKEN`` and have the scraper
-        send ``X-Metrics-Token`` to expose it (audit BUG-23 —运营指标不再裸奔).
+        send a Bearer token or the legacy ``X-Metrics-Token`` header.
         """
         token = os.environ.get("AION_METRICS_TOKEN", "")
-        if not token or request.headers.get("x-metrics-token") != token:
+        scheme, _, bearer = request.headers.get("authorization", "").partition(" ")
+        supplied_token = request.headers.get("x-metrics-token")
+        if supplied_token is None:
+            supplied_token = bearer if scheme.lower() == "bearer" else ""
+        if not token or not secrets.compare_digest(token.encode(), supplied_token.encode()):
             return PlainTextResponse("metrics disabled\n", status_code=404)
         from aion.core.db import get_sessionmaker
         from aion.services.observability import (
-            collect_business_metrics,
             collect_host_resource_metrics,
             format_prometheus_exposition,
+            production_observability,
         )
 
         try:
             async with get_sessionmaker()() as session:
-                values = await collect_business_metrics(session)
-                return PlainTextResponse(format_prometheus_exposition(values))
-        except Exception:  # noqa: BLE001 - metrics must not fail requests
-            fallback = format_prometheus_exposition(collect_host_resource_metrics())
-            return PlainTextResponse(fallback + "# database unavailable\n")
+                values, alerts = await production_observability(session, settings)
+                body = format_prometheus_exposition(values, alerts=alerts)
+        except Exception as exc:  # noqa: BLE001 - keep scrape liveness visible during a collection outage
+            logger.warning("could not collect Prometheus business metrics (%s)", type(exc).__name__)
+            body = format_prometheus_exposition(collect_host_resource_metrics(), business_available=False)
+        return PlainTextResponse(body, media_type=PROMETHEUS_CONTENT_TYPE)
 
     @app.get("/healthz", tags=["health"])
     async def healthz() -> dict[str, str]:

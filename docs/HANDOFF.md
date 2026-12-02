@@ -111,3 +111,12 @@
 3. 策略预算的占用、释放与重启恢复已在 PostgreSQL、PAPER 和模拟交易所回执中验证。部署后需在真实 Testnet 核对交易所最终数量和部分成交。未配置计划的模式沿用独立风控。已有无模式计划按 PAPER 解读；TESTNET 和 MAINNET 使用各自计划。同账户同品种的真实净持仓只允许一个预算策略占用，现货适配和虚拟策略分账仍待验证。
 4. 继续验证因子特征由档案到回测、PAPER 和决策的时点一致性，以及市场研究到策略执行和归因的端到端证据。
 5. 完成 Android 真机和移动端 Web 流程验证，并根据验收记录更新版本。日常开发继续使用 `v2.16.1-dev`，正式发布从 `main` 进行。
+
+### Prometheus 投递与验证
+
+生产观测 API 和指标端点对订阅品种逐个核验快照。缺少任一订阅品种的快照会触发关键告警。15 分钟 K 线断档率使用最近 96 个应当收盘的时段，预留两分钟入库时间，只计入对齐时段的最终 K 线。任一品种缺失率达到 5% 产生警告。Web 风控页和 Android 系统页显示各品种的比例。指标采集失败时，进程仍可响应，`aion_business_metrics_up` 降为零。
+
+- 在 AION 后端设置 `AION_METRICS_TOKEN`，把相同值以只读文件挂载到 Prometheus 的 `/run/secrets/aion_metrics_token`。将内部抓取主机名加入后端 `AION_TRUSTED_HOSTS`，同时保留已有域名。
+- 将 `deploy/monitoring/prometheus.yml` 和 `alerts.yml` 放在同一目录。示例服务名为 `backend:8000` 和 `alertmanager:9093`。Alertmanager 使用 `alertmanager.example.yml`，从 `/run/secrets/aion_alert_webhook_url` 读取值班接收器地址。
+- 在 `deploy/monitoring` 执行 `promtool test rules alerts.test.yml`。完整投递演练使用项目 Python 环境，从仓库根目录执行 `python scripts/drill_monitoring.py`。PATH 需包含 PostgreSQL 客户端、Prometheus、promtool、Alertmanager 和 amtool。用 PGHOST、PGUSER 选择可创建临时数据库的本地 PostgreSQL。脚本在空库上触发业务采集告警，应用实际迁移，等待本机 webhook 收到恢复事件并清理临时库。已核验版本为 PostgreSQL 16.2、Prometheus 3.5.0 和 Alertmanager 0.28.1。
+- 在监控目标运行七天后执行 `python scripts/check_monitoring_window.py --instance backend:8000`。结果包含两个原始指标的样本数、最长间隔、失败计数和 UTC Unix 时间。抓取间隔可通过 `--scrape-seconds` 指定。两个指标贯穿七天且都成功才会返回零。正式稳定性验收还需提供同一时段的研究任务、行情、恢复与订单对账记录。

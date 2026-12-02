@@ -286,12 +286,10 @@ async def get_observability(
     """
     from aion.services.observability import (
         build_release_and_incident_runbook,
-        collect_business_metrics,
-        evaluate_production_alerts,
+        production_observability,
     )
 
-    metrics_map = await collect_business_metrics(db)
-    alerts = evaluate_production_alerts(metrics_map)
+    metrics_map, alerts = await production_observability(db, settings)
     runbook = build_release_and_incident_runbook(
         mainnet_unlocked=settings.mainnet_enabled,
         current_version=__version__,

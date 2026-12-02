@@ -1,0 +1,27 @@
+groups:
+  - name: aion
+    rules:
+      - alert: AionExporterUnreachable
+        expr: up{job="aion"} == 0
+        for: 1m
+        labels:
+          severity: CRITICAL
+        annotations:
+          summary: "AION metrics endpoint is unreachable"
+      - alert: AionBusinessMetricsUnavailable
+        expr: aion_business_metrics_up{job="aion"} == 0
+        for: 1m
+        labels:
+          severity: CRITICAL
+        annotations:
+          summary: "AION cannot collect business metrics"
+      - alert: AionCriticalBusinessAlert
+        expr: aion_production_alert_active{job="aion",severity="CRITICAL"} == 1
+        for: 30s
+        annotations:
+          summary: "AION critical alert {{ $labels.code }}"
+      - alert: AionBusinessWarning
+        expr: aion_production_alert_active{job="aion",severity="WARN"} == 1
+        for: 2m
+        annotations:
+          summary: "AION warning {{ $labels.code }}"

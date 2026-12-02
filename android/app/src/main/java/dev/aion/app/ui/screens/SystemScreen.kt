@@ -322,7 +322,18 @@ fun SystemScreen(container: AppContainer, onNavigate: (String) -> Unit) {
                 val canaryCap = (runbook?.get("mainnet_canary_notional_cap_usd") as? JsonPrimitive)?.contentOrNull
                 KeyValueRow("主网发布冻结", if (frozen == "true") "已启用" else if (frozen == "false") "未启用" else "—")
                 KeyValueRow("主网灰度敞口上限（USD）", canaryCap ?: "未配置")
-                KeyValueRow("最大行情延迟(s)", (metrics?.get("market_staleness_max_seconds") as? JsonPrimitive)?.contentOrNull ?: "—")
+                val maxAge = (metrics?.get("market_staleness_max_seconds") as? JsonPrimitive)?.contentOrNull?.toDoubleOrNull()
+                KeyValueRow("最大行情延迟(s)", maxAge?.takeIf { it >= 0 }?.toString() ?: "暂无快照")
+                val gaps = metrics?.get("market_candle_gap_ratio_24h_by_symbol") as? JsonObject
+                gaps?.forEach { (symbol, value) ->
+                    val ratio = (value as? JsonPrimitive)?.contentOrNull?.toDoubleOrNull()
+                    KeyValueRow("$symbol · 24h 缺失 15m K 线", ratio?.let { "%.2f%%".format(it * 100) } ?: "—")
+                }
+                (obs?.get("alerts") as? JsonArray)?.forEach { value ->
+                    val alert = value as? JsonObject ?: return@forEach
+                    val code = (alert["code"] as? JsonPrimitive)?.contentOrNull ?: return@forEach
+                    KeyValueRow(code, (alert["message"] as? JsonPrimitive)?.contentOrNull ?: "—")
+                }
                 KeyValueRow("滚动 24h 模型花费($)", (metrics?.get("model_cost_usd_24h") as? JsonPrimitive)?.contentOrNull ?: "—")
                 KeyValueRow("无保护实盘仓位", (metrics?.get("live_positions_unprotected") as? JsonPrimitive)?.contentOrNull ?: "0")
                 val venueList = (venuesState.data?.get("venues") as? JsonArray).orEmpty()

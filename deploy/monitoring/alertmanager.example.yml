@@ -1,0 +1,12 @@
+route:
+  receiver: aion-operators
+  group_by: [alertname, instance, code]
+  group_wait: 15s
+  group_interval: 1m
+  repeat_interval: 2h
+
+receivers:
+  - name: aion-operators
+    webhook_configs:
+      - send_resolved: true
+        url_file: /run/secrets/aion_alert_webhook_url
