@@ -163,3 +163,39 @@ def test_funding_cost_uses_published_settlement_and_stress_for_uncovered_bars():
     uncovered = aligned_observations(snapshot["bars"], [1] * 7, [0], 2)
     assert not uncovered[0]["funding_covered"]
     assert uncovered[0]["funding_stress"] > 0
+
+
+@pytest.mark.asyncio(loop_scope="session")
+async def test_decision_loads_selected_owned_or_shared_strategy_outside_recent_list(trader_user, admin_user):
+    from aion.models import Strategy, StrategyVersion
+
+    async with get_sessionmaker()() as db:
+        own = Strategy(name="older chosen strategy", user_id=trader_user.id)
+        shared = Strategy(name="shared chosen strategy", user_id=None)
+        foreign = Strategy(name="personal strategy", user_id=admin_user.id)
+        db.add_all([own, shared, foreign])
+        await db.flush()
+        for strategy in (own, shared, foreign):
+            version = StrategyVersion(strategy_id=strategy.id, version=1, params={"source": strategy.name})
+            db.add(version)
+            await db.flush()
+            strategy.active_version_id = version.id
+        await db.flush()
+        for index in range(21):
+            db.add(Strategy(name=f"newer strategy {index}", user_id=trader_user.id))
+        await db.flush()
+
+        async def context(strategy):
+            return await build_inputs(db, "BTCUSDT", "15m", user_id=trader_user.id,
+                                      strategy_id=strategy.id, market_research={"inputs": {}})
+
+        for strategy in (own, shared):
+            inputs = await context(strategy)
+            assert str(strategy.id) not in {s["id"] for s in inputs["strategies_available"]}
+            assert inputs["strategy"]["params"] == {"source": strategy.name}
+            assert inputs["strategy"]["version_id"] == str(strategy.active_version_id)
+        assert (await context(foreign))["strategy"] is None
+        own.active_version_id = foreign.active_version_id
+        await db.flush()
+        invalid = (await context(own))["strategy"]
+        assert invalid["params"] == {} and invalid["version_id"] is None

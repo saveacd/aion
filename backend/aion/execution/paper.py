@@ -141,15 +141,36 @@ class PaperBroker:
         The caller owns the transaction (commit). Idempotent via the intent key:
         a second call for the same intent returns the existing order.
         """
-        if intent.strategy_id is not None and intent.user_id is not None:
-            from aion.exchange.venue import lock_strategy_budget_ledger
-
-            await lock_strategy_budget_ledger(db, intent.user_id, "PAPER")
-        existing = await db.scalar(
-            select(Order).where(Order.client_order_id == paper_client_order_id(intent.intent_key))
-        )
+        # Serialize retries on the durable intent, including entries without a
+        # strategy budget. Only the persisted, matching decision can authorize it.
+        approved = (await db.execute(
+            select(TradeIntent, RiskDecision)
+            .join(RiskDecision, RiskDecision.intent_id == TradeIntent.id)
+            .where(
+                TradeIntent.id == intent.id, RiskDecision.id == decision.id,
+                RiskDecision.approved.is_(True), TradeIntent.intent_type == "ENTRY",
+                TradeIntent.mode == "PAPER", RiskDecision.mode == "PAPER",
+                RiskDecision.symbol == TradeIntent.symbol,
+                RiskDecision.user_id.is_not_distinct_from(TradeIntent.user_id),
+            )
+            .with_for_update(of=TradeIntent)
+            .execution_options(populate_existing=True)
+        )).one_or_none()
+        if approved is None:
+            return None
+        intent, decision = approved
+        existing = await db.scalar(select(Order).where(
+            Order.intent_id == intent.id, Order.mode == "PAPER",
+            Order.client_order_id == paper_client_order_id(intent.intent_key),
+        ))
         if existing is not None:
             return existing
+        if intent.status != "APPROVED":
+            return None
+        if intent.expires_at <= utcnow():
+            intent.status = "EXPIRED"
+            intent.rejection_code = "INTENT_EXPIRED"
+            return None
 
         mark = await self.latest_price(db, intent.symbol)
         if mark is None or mark <= 0:

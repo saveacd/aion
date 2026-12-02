@@ -1225,3 +1225,33 @@ async def test_paper_outcome_migration_round_trip_uses_recorded_commissions(trad
             assert outcome.pnl_usd == pytest.approx(expected[0], abs=D("0.0000001"))
             assert outcome.fee_usd == pytest.approx(expected[1], abs=D("0.0000001"))
             assert outcome.r_multiple == expected[2]
+
+
+async def test_paper_entry_requires_current_matching_decision_and_serializes_retries(trader_user):
+    await _seed_price("BTCUSDT", "50000")
+    intent, decision = await _make_intent(trader_user.id)
+    other, other_decision = await _make_intent(trader_user.id)
+    broker = PaperBroker(get_sessionmaker())
+    async with get_sessionmaker()() as db:
+        assert await broker.submit_entry(db, intent, other_decision) is None
+        stale = await db.get(TradeIntent, other.id)
+        stale.expires_at = utcnow() - dt.timedelta(minutes=1)
+        await db.flush()
+        assert await broker.submit_entry(db, other, other_decision) is None
+        assert stale.status == "EXPIRED"
+        await db.commit()
+
+    barrier = asyncio.Barrier(2)
+
+    async def submit():
+        async with get_sessionmaker()() as db:
+            await barrier.wait()
+            order = await broker.submit_entry(db, intent, decision)
+            await db.commit()
+            return order.id
+
+    first, retry = await asyncio.wait_for(asyncio.gather(submit(), submit()), timeout=10)
+    assert first == retry
+    async with get_sessionmaker()() as db:
+        assert len((await db.scalars(select(PaperPosition))).all()) == 1
+        assert len((await db.scalars(select(Fill))).all()) == 1

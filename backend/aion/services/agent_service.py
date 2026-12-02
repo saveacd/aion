@@ -17,7 +17,7 @@ from decimal import Decimal
 from functools import partial
 from typing import Any
 
-from sqlalchemy import select
+from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from aion.agents.base import AgentContext, DbRunRecorder
@@ -510,10 +510,20 @@ async def build_inputs(
             }
             for s in owned
         ]
-        chosen = next((s for s in owned if strategy_id is not None and s.id == strategy_id), None)
+        # The recent-strategies list is a UI-sized prompt summary. Resolve the
+        # explicitly selected strategy independently, including shared strategies.
+        chosen = None
+        if strategy_id is not None:
+            chosen = await db.scalar(select(Strategy).where(
+                Strategy.id == strategy_id,
+                or_(Strategy.user_id == user_id, Strategy.user_id.is_(None)),
+            ))
         if chosen is not None:
             version = (
-                await db.get(StrategyVersion, chosen.active_version_id)
+                await db.scalar(select(StrategyVersion).where(
+                    StrategyVersion.id == chosen.active_version_id,
+                    StrategyVersion.strategy_id == chosen.id,
+                ))
                 if chosen.active_version_id
                 else None
             )
@@ -522,6 +532,8 @@ async def build_inputs(
                 "name": chosen.name,
                 "state": chosen.state,
                 "interval": chosen.interval,
+                "version_id": str(version.id) if version else None,
+                "version": version.version if version else None,
                 "params": (version.params if version else {}),
                 "risk_assumptions": (version.risk_assumptions if version else {}),
                 "invalidation": (version.invalidation if version else None),
