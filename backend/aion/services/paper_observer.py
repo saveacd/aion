@@ -132,6 +132,7 @@ async def process_paper_sessions(session_factory: async_sessionmaker) -> int:
     from aion.models.market import MarketCandle
     from aion.models.research import PaperStrategySession, PaperTradeRecord, StrategyCandidate
     from aion.quant.strategy_research import as_backtest_candles, build_frozen_signal_series
+    from aion.services.factor_service import load_factor_signal_candles
 
     advanced = 0
     async with session_factory() as db:
@@ -179,7 +180,10 @@ async def process_paper_sessions(session_factory: async_sessionmaker) -> int:
                     if f.status == "ACTIVE" and (f.created_at is None or f.created_at <= session_created_at)
                 ]
             candles = as_backtest_candles(candles_rows)
-            signals = build_frozen_signal_series(spec, factors, candles)
+            signal_rows = await load_factor_signal_candles(
+                db, symbol, interval, candles_rows, factors, as_of=dt.datetime.now(dt.UTC),
+            )
+            signals = build_frozen_signal_series(spec, factors, as_backtest_candles(signal_rows))
             kind = str(spec.get("strategy_kind", "trend_confirmation"))
             params = dict(spec.get("parameters") or {})
             threshold = float(params.get("signal_threshold") or {

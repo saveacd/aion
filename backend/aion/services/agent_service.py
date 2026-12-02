@@ -477,7 +477,12 @@ async def build_inputs(
                 .limit(100)
             )
         ).scalars().all()
-        factor_signals = build_factor_signals(active_factor_rows, candles)
+        from aion.services.factor_service import load_factor_signal_candles
+
+        signal_candles = await load_factor_signal_candles(
+            db, symbol, interval, candles, active_factor_rows, as_of=datetime.now(UTC),
+        )
+        factor_signals = build_factor_signals(active_factor_rows, signal_candles)
 
     from aion.quant.strategy_evolution import build_strategy_evolution
     strategy_evolution = build_strategy_evolution(factor_signals, market_regime, learning)

@@ -123,17 +123,16 @@ def build_frozen_signal_series(
         weights: dict[str, float] = {}
         for key, raw_w in frozen_weights.items():
             rec = by_key.get(str(key))
-            if rec is None:
-                continue
             try:
                 w = float(raw_w)
             except (TypeError, ValueError):
-                continue
+                return {}
+            if w > 0 and rec is None:
+                return {}
             if w > 0:
                 selected.append(rec)
                 weights[str(getattr(rec, "factor_name", key))] = w
-        if selected:
-            return _build_consensus(selected, candles, factor_weights=weights)
+        return _build_consensus(selected, candles, factor_weights=weights) if selected else {}
 
     frozen_ids = spec.get("factor_ids") or spec.get("factor_names")
     if isinstance(frozen_ids, Sequence) and not isinstance(frozen_ids, str | bytes) and frozen_ids:
@@ -142,8 +141,10 @@ def build_frozen_signal_series(
             rec for rec in factors
             if str(getattr(rec, "id", "")) in allowed or str(getattr(rec, "factor_name", "")) in allowed
         ]
-        if selected:
-            return _build_consensus(selected, candles)
+        matched = {
+            key for rec in selected for key in (str(getattr(rec, "id", "")), str(getattr(rec, "factor_name", "")))
+        }
+        return _build_consensus(selected, candles) if allowed <= matched else {}
 
     return _build_consensus(factors, candles)
 
@@ -170,7 +171,7 @@ class _FactorConsensusStrategy:
 
 def as_backtest_candles(rows: Sequence[Any]) -> list[Candle]:
     return [
-        Candle(
+        row if isinstance(row, Candle) else Candle(
             open_time=row.open_time,
             open=Decimal(row.open),
             high=Decimal(row.high),

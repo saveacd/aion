@@ -218,7 +218,10 @@ async def factor_intelligence(
         .limit(100)
     )).scalars().all()
     regime = detect_market_regime(candles)
-    signals = build_factor_signals(records, candles) if candles else {
+    signal_candles = await factor_service.load_factor_signal_candles(
+        db, target, interval, candles, records, as_of=dt.datetime.now(dt.UTC),
+    )
+    signals = build_factor_signals(records, signal_candles) if signal_candles else {
         "available": False, "market_regime": regime, "factor_count": 0,
         "composite_signal": None, "bias": "NO_VALIDATED_FACTORS", "factors": [],
         "policy": "无已收盘 K 线或 ACTIVE 因子；不得虚构因子信号。",

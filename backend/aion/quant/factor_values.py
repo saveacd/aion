@@ -7,10 +7,29 @@ import math
 from collections.abc import Sequence
 from typing import Any
 
-from aion.quant.factor_discovery import evaluate_expression, parse_expression
+from aion.quant.factor_discovery import (
+    MICROSTRUCTURE_LEAVES,
+    Expression,
+    evaluate_expression,
+    parse_expression,
+)
 from aion.quant.factors import FactorFormula, compute_series
 
 DSL_FORMULA = "FACTOR_DSL"
+
+
+def needs_point_in_time_data(record: Any) -> bool:
+    if record.formula != DSL_FORMULA:
+        return record.formula in MICROSTRUCTURE_LEAVES
+    try:
+        root = parse_expression(record.expression)
+    except ValueError:
+        return False
+
+    def has_feature(node: Expression) -> bool:
+        return node.operation in MICROSTRUCTURE_LEAVES or any(has_feature(child) for child in node.arguments)
+
+    return has_feature(root)
 
 
 def factor_series(record: Any, candles: Sequence) -> list:

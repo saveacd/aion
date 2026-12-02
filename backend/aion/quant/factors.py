@@ -107,6 +107,8 @@ def _get(bar: Any, field: str) -> float:
                 return float(bar[key])
         else:
             value = getattr(bar, key, None)
+            if value is None and (features := getattr(bar, "features", None)):
+                value = features.get(key)
             if value is not None:
                 return float(value)
     raise KeyError(field)
@@ -189,6 +191,26 @@ def _zscore_series(xs: Sequence[float], lookback: int) -> list[float | None]:
         mean = _sma(window)
         out.append((xs[i] - mean) / sd if sd > 1e-12 else None)
     return out
+
+
+def _observed_means(values: Sequence[float | None], lookback: int) -> list[float | None]:
+    result: list[float | None] = [None] * len(values)
+    for i in range(lookback - 1, len(values)):
+        window = [value for value in values[i + 1 - lookback : i + 1] if value is not None]
+        if len(window) == lookback:
+            result[i] = _sma(window)
+    return result
+
+
+def _observed_zscores(values: Sequence[float | None], lookback: int) -> list[float | None]:
+    result: list[float | None] = [None] * len(values)
+    for i in range(lookback - 1, len(values)):
+        window = [value for value in values[i + 1 - lookback : i + 1] if value is not None]
+        if len(window) == lookback:
+            deviation = _stdev(window)
+            if deviation > 1e-12:
+                result[i] = (window[-1] - _sma(window)) / deviation
+    return result
 
 
 def _returns(closes: Sequence[float]) -> list[float | None]:
@@ -303,8 +325,12 @@ def compute_series(
             span = hi - lo
             out.append((closes[i] - (hi + lo) / 2.0) / span if span > 1e-12 else None)
         return out
+    point_in_time = bool(candles and _opt_values(candles[:1], "point_in_time_schema")[0] == 2)
+
     if formula is FactorFormula.ORDERBOOK_IMBALANCE:
         ob = _opt_values(candles, "orderbook_imbalance")
+        if point_in_time:
+            return _observed_means(ob, lookback)
         highs = _values(candles, "high")
         lows = _values(candles, "low")
         raw_clv = [
@@ -315,6 +341,9 @@ def compute_series(
         ]
         return [None if i + 1 < lookback else _sma(raw_clv[i + 1 - lookback : i + 1]) for i in range(n)]
     if formula is FactorFormula.TAKER_FLOW_IMBALANCE:
+        observed = _opt_values(candles, "taker_flow_observed")
+        if point_in_time:
+            return _observed_means(observed, lookback)
         tr = _opt_values(candles, "taker_buy_sell_ratio")
         opens = _values(candles, "open")
         vols = _values(candles, "volume")
@@ -323,8 +352,12 @@ def compute_series(
             if i + 1 < lookback:
                 out.append(None)
                 continue
-            win_tr = [v for v in tr[i + 1 - lookback : i + 1] if v is not None]
-            if len(win_tr) == lookback:
+            start = i + 1 - lookback
+            win_observed = [v for v in observed[start : i + 1] if v is not None]
+            win_tr = [v for v in tr[start : i + 1] if v is not None]
+            if len(win_observed) == lookback:
+                out.append(_sma(win_observed))
+            elif len(win_tr) == lookback:
                 avg_r = _sma(win_tr)
                 out.append((avg_r - 1.0) / (avg_r + 1.0) if avg_r > -1.0 else 0.0)
             else:
@@ -334,6 +367,8 @@ def compute_series(
         return out
     if formula is FactorFormula.FUNDING_Z:
         fr = _opt_values(candles, "funding_rate")
+        if point_in_time:
+            return _observed_zscores(fr, lookback)
         if sum(1 for v in fr if v is not None) >= lookback:
             filled = [v if v is not None else 0.0 for v in fr]
             return _zscore_series(filled, lookback)
@@ -349,12 +384,16 @@ def compute_series(
                 continue
             if oi[i] is not None and oi[i - lookback] is not None and oi[i - lookback] > 0:
                 out.append(oi[i] / oi[i - lookback] - 1.0)
+            elif point_in_time:
+                out.append(None)
             else:
                 prev_v = _sma(vols[max(0, i - lookback) : i])
                 out.append((vols[i] / prev_v - 1.0) if prev_v > 1e-12 else None)
         return out
     if formula is FactorFormula.LONG_SHORT_CROWDING:
         ls = _opt_values(candles, "long_short_ratio")
+        if point_in_time:
+            return _observed_zscores([math.log(v) if v is not None and v > 0 else None for v in ls], lookback)
         if sum(1 for v in ls if v is not None) >= lookback:
             filled = [math.log(max(v, 1e-6)) if v is not None else 0.0 for v in ls]
             return _zscore_series(filled, lookback)
@@ -363,7 +402,9 @@ def compute_series(
     if formula is FactorFormula.CROSS_ASSET_SPREAD:
         peer = _opt_values(candles, "peer_close")
         out = []
+        saw_peer = False
         for i in range(n):
+            saw_peer = saw_peer or peer[i] is not None
             if i < lookback or closes[i - lookback] <= 0:
                 out.append(None)
                 continue
@@ -371,6 +412,8 @@ def compute_series(
             if peer[i] is not None and peer[i - lookback] is not None and peer[i - lookback] > 0:
                 peer_ret = peer[i] / peer[i - lookback] - 1.0
                 out.append(own_ret - peer_ret)
+            elif point_in_time or saw_peer:
+                out.append(None)
             else:
                 half = max(1, lookback // 2)
                 short_ret = closes[i] / closes[i - half] - 1.0 if closes[i - half] > 0 else 0.0
@@ -378,6 +421,8 @@ def compute_series(
         return out
     if formula is FactorFormula.LIQUIDATION_IMBALANCE:
         liq = _opt_values(candles, "liquidation_imbalance")
+        if point_in_time:
+            return _observed_means(liq, lookback)
         opens = _values(candles, "open")
         highs = _values(candles, "high")
         lows = _values(candles, "low")

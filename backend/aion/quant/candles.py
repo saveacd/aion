@@ -10,8 +10,8 @@ See MASTER_SPEC §7 (Quant Engine) — data validation, multi-timeframe aggregat
 from __future__ import annotations
 
 import datetime as dt
-from collections.abc import Sequence
-from dataclasses import dataclass
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, field
 from decimal import Decimal
 from enum import StrEnum
 
@@ -37,6 +37,7 @@ class Candle:
     close: Decimal
     volume: Decimal
     interval_seconds: int = 60
+    features: Mapping[str, str] = field(default_factory=dict, hash=False, repr=False)
 
     def __post_init__(self) -> None:
         if self.interval_seconds <= 0:

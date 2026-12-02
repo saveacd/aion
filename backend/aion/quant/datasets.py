@@ -9,6 +9,11 @@ from decimal import Decimal
 
 from aion.quant.candles import Candle, detect_gaps, validate_candles
 
+POINT_IN_TIME_FEATURES = frozenset({
+    "orderbook_imbalance", "taker_flow_imbalance", "taker_flow_observed", "long_short_ratio", "liquidation_imbalance",
+    "funding_rate", "open_interest", "peer_close", "peer_symbol", "point_in_time_schema",
+})
+
 INTERVAL_SECONDS = {
     "1m": 60, "3m": 180, "5m": 300, "15m": 900, "30m": 1800, "1h": 3600,
     "2h": 7200, "4h": 14400, "6h": 21600, "8h": 28800, "12h": 43200,
@@ -102,6 +107,11 @@ def restore_candles(dataset: dict) -> list[Candle]:
     """Restore the precise OHLCV rows stored with the experiment."""
     period = INTERVAL_SECONDS[dataset["interval"]]
     return [
-        Candle(dt.datetime.fromisoformat(row["t"]), *(Decimal(row[key]) for key in ("o", "h", "l", "c", "v")), period)
+        Candle(
+            dt.datetime.fromisoformat(row["t"]),
+            *(Decimal(row[key]) for key in ("o", "h", "l", "c", "v")),
+            period,
+            features={key: value for key, value in row.items() if key in POINT_IN_TIME_FEATURES},
+        )
         for row in dataset["bars"]
     ]

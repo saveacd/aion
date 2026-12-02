@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import datetime as dt
 import uuid
+from collections.abc import Sequence
 from decimal import Decimal as D
 from typing import Any
 
@@ -49,10 +50,13 @@ async def load_candles(
     return list(reversed(rows))
 
 
-async def freeze_research_dataset(db: AsyncSession, symbol: str, interval: str, as_of: dt.datetime) -> dict:
+async def freeze_research_dataset(
+    db: AsyncSession, symbol: str, interval: str, as_of: dt.datetime, *, limit: int = CANDLE_LOAD_LIMIT,
+) -> dict:
     from bisect import bisect_right
 
     from aion.models.market import (
+        DerivativesSnapshot,
         MarketAggTrade,
         MarketLiquidation,
         MarketLongShortRatio,
@@ -60,7 +64,7 @@ async def freeze_research_dataset(db: AsyncSession, symbol: str, interval: str, 
     )
     from aion.quant.datasets import freeze_candles
 
-    candles = await load_candles(db, symbol, interval, as_of=as_of)
+    candles = await load_candles(db, symbol, interval, limit, as_of=as_of)
     funding = []
     microstructure_by_bar: dict[str, dict[str, str]] = {}
     if candles:
@@ -73,6 +77,21 @@ async def freeze_research_dataset(db: AsyncSession, symbol: str, interval: str, 
         # Point-in-time microstructure alignment per candle (A13).
         openings = [c.open_time.astimezone(dt.UTC) for c in candles]
         bar_keys = [t.isoformat() for t in openings]
+        primary_by_open = {c.open_time: c for c in candles}
+        benchmark = "ETHUSDT" if symbol == "BTCUSDT" else "BTCUSDT"
+        benchmark_rows = (await db.scalars(
+            select(MarketCandle).where(
+                MarketCandle.symbol == benchmark, MarketCandle.interval == interval,
+                MarketCandle.is_final.is_(True), MarketCandle.open_time >= window_start,
+                MarketCandle.close_time <= as_of,
+            )
+        )).all()
+        for peer in benchmark_rows:
+            primary = primary_by_open.get(peer.open_time)
+            if primary is not None and peer.close_time <= primary.close_time and peer.close > 0:
+                microstructure_by_bar[primary.open_time.astimezone(dt.UTC).isoformat()] = {
+                    "peer_symbol": benchmark, "peer_close": str(peer.close),
+                }
 
         def _bar_key(ts: dt.datetime) -> str | None:
             ts_utc = ts.astimezone(dt.UTC) if ts.tzinfo is not None else ts.replace(tzinfo=dt.UTC)
@@ -101,6 +120,20 @@ async def freeze_research_dataset(db: AsyncSession, symbol: str, interval: str, 
             if bk is not None and ls.long_short_ratio is not None:
                 microstructure_by_bar.setdefault(bk, {})["long_short_ratio"] = str(ls.long_short_ratio)
 
+        derivatives = (await db.scalars(select(DerivativesSnapshot).where(
+            DerivativesSnapshot.symbol == symbol,
+            DerivativesSnapshot.captured_at >= window_start,
+            DerivativesSnapshot.captured_at <= as_of,
+        ).order_by(DerivativesSnapshot.captured_at, DerivativesSnapshot.id))).all()
+        for sample in derivatives:
+            key = _bar_key(sample.captured_at)
+            if key is not None:
+                bar_data = microstructure_by_bar.setdefault(key, {})
+                for feature in ("funding_rate", "open_interest"):
+                    value = getattr(sample, feature)
+                    if value is not None and value.is_finite():
+                        bar_data[feature] = str(value)
+
         trade_rows = (await db.scalars(select(MarketAggTrade).where(
             MarketAggTrade.symbol == symbol,
             MarketAggTrade.traded_at >= window_start,
@@ -122,7 +155,10 @@ async def freeze_research_dataset(db: AsyncSession, symbol: str, interval: str, 
             sv = sell_vol.get(bk, D("0"))
             tot = bv + sv
             if tot > 0:
-                microstructure_by_bar.setdefault(bk, {})["taker_flow_imbalance"] = str((bv - sv) / tot)
+                imbalance = str((bv - sv) / tot)
+                microstructure_by_bar.setdefault(bk, {}).update(
+                    taker_flow_imbalance=imbalance, taker_flow_observed=imbalance,
+                )
 
         liq_rows = (await db.scalars(select(MarketLiquidation).where(
             MarketLiquidation.symbol == symbol,
@@ -147,6 +183,10 @@ async def freeze_research_dataset(db: AsyncSession, symbol: str, interval: str, 
             if tot > 0:
                 microstructure_by_bar.setdefault(bk, {})["liquidation_imbalance"] = str((ls_v - ll) / tot)
 
+    if any(microstructure_by_bar.values()):
+        for bar_key in bar_keys:
+            microstructure_by_bar.setdefault(bar_key, {})["point_in_time_schema"] = "2"
+
     return freeze_candles(
         candles,
         symbol=symbol,
@@ -155,6 +195,24 @@ async def freeze_research_dataset(db: AsyncSession, symbol: str, interval: str, 
         funding=funding,
         microstructure_by_bar=microstructure_by_bar or None,
     )
+
+
+async def load_factor_signal_candles(
+    db: AsyncSession, symbol: str, interval: str, candles: Sequence[MarketCandle],
+    records: Sequence[FactorRecord], *, as_of: dt.datetime,
+) -> Sequence:
+    """Use the same frozen features for research and runtime signal consumers."""
+    from aion.quant.datasets import restore_candles
+    from aion.quant.factor_values import needs_point_in_time_data
+
+    if not candles or not any(needs_point_in_time_data(record) for record in records):
+        return candles
+    dataset = await freeze_research_dataset(db, symbol, interval, as_of, limit=len(candles))
+    if not dataset["quality"]["eligible"]:
+        return []
+    # Runtime readers require observed inputs. Keep the stored OHLCV-only manifest unchanged.
+    bars = [{**bar, "point_in_time_schema": "2"} for bar in dataset["bars"]]
+    return restore_candles({**dataset, "bars": bars})
 
 
 async def run_factor_research(

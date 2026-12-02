@@ -27,7 +27,7 @@ async def _log(db: AsyncSession, task: FactorResearchTask, event: str, message: 
 async def process_one(session_factory: async_sessionmaker, settings) -> bool:
     """Claim and process at most one queued task. Returns whether work was found."""
     from aion.models import TradingControlState
-    from aion.quant.datasets import restore_candles
+    from aion.quant.datasets import POINT_IN_TIME_FEATURES, restore_candles
     from aion.quant.factor_discovery import discover, discover_extended
     from aion.services.agent_service import (
         build_gateway,
@@ -90,10 +90,7 @@ async def process_one(session_factory: async_sessionmaker, settings) -> bool:
                     return True
                 row.result = {**row.result, "dataset": dataset, "peer_datasets": peers}
                 await db.commit()
-        has_micro = any(
-            any(k in bar for k in ("orderbook_imbalance", "taker_flow_imbalance", "long_short_ratio", "liquidation_imbalance"))
-            for bar in dataset.get("bars", ())
-        )
+        has_micro = any(not POINT_IN_TIME_FEATURES.isdisjoint(bar) for bar in dataset.get("bars", ()))
         if has_micro:
             discovery = await asyncio.to_thread(discover_extended, dataset, horizon)
             extended_discovery = discovery

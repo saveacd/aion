@@ -159,3 +159,58 @@ async def test_snapshot_failure_does_not_wedge_worker_queue(client, auth_headers
     task = (await client.get(f"{path}/{queued.json()['id']}", headers=auth_headers)).json()
     assert task["status"] == "FAILED"
     assert task["attempts"] == 3
+
+
+@pytest.mark.asyncio(loop_scope="session")
+async def test_point_in_time_benchmark_and_trade_features_survive_runtime_conversion(db_session):
+    from aion.models.market import MarketAggTrade
+    from aion.quant.datasets import restore_candles
+    from aion.quant.strategy_research import as_backtest_candles
+    from aion.services.factor_service import freeze_research_dataset
+
+    primary = candles(40)
+    peers = [
+        MarketCandle(
+            symbol="ETHUSDT", interval="15m", open_time=bar.open_time,
+            close_time=bar.close_time, open=D(100 + index), high=D(101 + index),
+            low=D(99 + index), close=D(100 + index), volume=D(30), quote_volume=D(3000),
+            is_final=True, source="test",
+        )
+        for index, bar in enumerate(primary)
+    ]
+    peers[37].close_time += dt.timedelta(seconds=1)
+    db_session.add_all([*primary, *peers])
+    for index, bar in enumerate(primary):
+        db_session.add(MarketAggTrade(
+            symbol="BTCUSDT", agg_trade_id=index, price=D(100), quantity=D(3), quote_quantity=D(300),
+            is_buyer_maker=True, traded_at=bar.open_time + dt.timedelta(minutes=5),
+        ))
+    await db_session.commit()
+
+    snapshot = await freeze_research_dataset(db_session, "BTCUSDT", "15m", primary[-1].close_time)
+    assert snapshot["bars"][38]["peer_symbol"] == "ETHUSDT"
+    assert D(snapshot["bars"][38]["peer_close"]) == D(138)
+    assert "peer_close" not in snapshot["bars"][37]
+    restored = as_backtest_candles(restore_candles(snapshot))
+    assert restored[38].features["peer_symbol"] == "ETHUSDT"
+
+    cross = parse_expression(["CROSS_ASSET_SPREAD", 8])
+    flow = parse_expression(["TAKER_FLOW_IMBALANCE", 8])
+    assert evaluate_expression(cross, restored) == evaluate_expression(cross, snapshot["bars"])
+    assert evaluate_expression(cross, restored)[37] is None
+    assert evaluate_expression(flow, restored)[-1] == -1.0
+
+
+def test_missing_frozen_factor_does_not_fall_back_to_a_new_factor():
+    from types import SimpleNamespace
+
+    from aion.quant.strategy_research import as_backtest_candles, build_frozen_signal_series
+
+    alternatives = [
+        SimpleNamespace(factor_name=f"other-{lookback}", formula="MOMENTUM", direction="POSITIVE", lookback_bars=lookback)
+        for lookback in (8, 16)
+    ]
+    rows = as_backtest_candles(candles(40))
+    assert build_frozen_signal_series({}, alternatives, rows)
+    assert not build_frozen_signal_series({"factor_weights": {"missing": 1}}, alternatives, rows)
+    assert not build_frozen_signal_series({"factor_names": ["missing"]}, alternatives, rows)
