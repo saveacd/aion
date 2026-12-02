@@ -96,7 +96,7 @@
 
 ### 本地验证
 
-- 后端使用 Python 3.12、PostgreSQL 16.2 和 Redis 7.4.8。Alembic 在独立数据库升级到 `d318f9b53c21`。ORM 与迁移仍有旧的默认值、索引和外键删除行为差异，不能直接用自动生成的迁移覆盖。
+- 后端使用 Python 3.12、PostgreSQL 16.2 和 Redis 7.4.8。Alembic 在独立数据库升级到 `e319c6f2987a`。ORM 与迁移仍有旧的默认值、索引和外键删除行为差异，不能直接用自动生成的迁移覆盖。
 - 监控按账户、模式、品种和方向匹配交易所止损编号。已配置的每模式策略预算在发单前与订单或改单请求一起检查并提交。同策略并发、任务重启及撤单通过账本核对。未知委托保留额度，部分成交转入仓位占用，确认撤销或平仓后释放相应额度。Web 和安卓可按模式查看。
 - 扩展发现和旧发现均可从保存的版本及数据复算。盘口已按实际模型字段读入，缺少足够样本的实验保留可查询的结果。新增快照按收盘时间对齐对照品种和逐笔成交流，研究、PAPER 和决策复用点时特征。扩展特征缺测时保留空值。
 - 主网可显式开启发布冻结或灰度敞口上限。组合和个别交易的原有硬风控继续生效，测试网及减仓平仓可以用于验证。
@@ -120,3 +120,8 @@
 - 将 `deploy/monitoring/prometheus.yml` 和 `alerts.yml` 放在同一目录。示例服务名为 `backend:8000` 和 `alertmanager:9093`。Alertmanager 使用 `alertmanager.example.yml`，从 `/run/secrets/aion_alert_webhook_url` 读取值班接收器地址。
 - 在 `deploy/monitoring` 执行 `promtool test rules alerts.test.yml`。完整投递演练使用项目 Python 环境，从仓库根目录执行 `python scripts/drill_monitoring.py`。PATH 需包含 PostgreSQL 客户端、Prometheus、promtool、Alertmanager 和 amtool。用 PGHOST、PGUSER 选择可创建临时数据库的本地 PostgreSQL。脚本在空库上触发业务采集告警，应用实际迁移，等待本机 webhook 收到恢复事件并清理临时库。已核验版本为 PostgreSQL 16.2、Prometheus 3.5.0 和 Alertmanager 0.28.1。
 - 在监控目标运行七天后执行 `python scripts/check_monitoring_window.py --instance backend:8000`。结果包含两个原始指标的样本数、最长间隔、失败计数和 UTC Unix 时间。抓取间隔可通过 `--scrape-seconds` 指定。两个指标贯穿七天且都成功才会返回零。正式稳定性验收还需提供同一时段的研究任务、行情、恢复与订单对账记录。
+
+
+### PAPER 成交与归因核对
+
+止损跳价时，PAPER 使用本次观测到的价格，并按买卖方向计入既有滑点。两个事务同时处理同一仓位时，行锁保证只产生一笔退出和一条归因。交易净收益及 R 倍数包含开平两侧实际手续费，当日已实现盈亏按手续费发生日记账。数据库迁移 `e319c6f2987a` 按既有 PAPER 成交账本重算可唯一关联的历史归因。历史跳价缺少当时的可成交报价，保留当时记录的成交价。回归验证涵盖多空双向跳价、并发平仓、账本和归因收益一致性，以及旧口径迁移后重复执行的结果。

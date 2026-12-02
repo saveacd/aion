@@ -261,7 +261,7 @@ class PaperBroker:
         callers (manual close + learning sweep + autopilot) cannot double-close
         one position and book the loss twice.
         """
-        await db.refresh(position)
+        await db.refresh(position, with_for_update=True)
         if position.status != "OPEN":
             raise ValueError("position is not OPEN (already closed?)")
         side = "SELL" if position.position_side == "LONG" else "BUY"
@@ -338,11 +338,16 @@ class PaperBroker:
         intent = (
             await db.get(TradeIntent, position.intent_id) if position.intent_id else None
         )
+        entry_fee = await db.scalar(
+            select(func.coalesce(func.sum(Fill.commission), 0)).where(Fill.order_id == position.entry_order_id)
+        ) if position.entry_order_id else D("0")
+        total_fees = commission + D(entry_fee)
+        net = gross - total_fees
         r_multiple: Decimal | None = None
         if position.stop_loss:
             risk_per_unit = abs(entry - D(position.stop_loss))
             if risk_per_unit > 0:
-                r_multiple = gross / (risk_per_unit * quantity)
+                r_multiple = net / (risk_per_unit * quantity)
         holding = D(str((now - position.opened_at).total_seconds() / 60))
 
         outcome = TradeOutcome(
@@ -355,8 +360,8 @@ class PaperBroker:
             quantity=quantity,
             entry_price=entry,
             exit_price=fill_price,
-            pnl_usd=realized,
-            fee_usd=commission,
+            pnl_usd=net,
+            fee_usd=total_fees,
             r_multiple=r_multiple,
             holding_minutes=holding,
             regime=await self._regime_at_entry(db, intent),
@@ -393,26 +398,16 @@ class PaperBroker:
             return
         now = utcnow()
 
-        fills = (
-            await db.execute(
-                select(Fill)
-                .join(Order, Fill.order_id == Order.id)
-                .where(Order.user_id == user_id, Order.mode == "PAPER")
-            )
-        ).scalars().all()
-        realized = sum((D(f.realized_pnl) for f in fills if f.realized_pnl is not None), D("0"))
-        entry_fees = sum(
-            (D(f.commission) for f in fills if f.realized_pnl is None), D("0")
-        )
-        today = now.date()
-        daily_realized = sum(
-            (
-                D(f.realized_pnl)
-                for f in fills
-                if f.realized_pnl is not None and f.traded_at.date() == today
-            ),
-            D("0"),
-        )
+        # Each fill changes the wallet once: entry commission or net exit PnL.
+        cash_flow = func.coalesce(Fill.realized_pnl, -Fill.commission, 0)
+        day_start = now.replace(hour=0, minute=0, second=0, microsecond=0)
+        wallet_change, daily_realized = (await db.execute(
+            select(
+                func.coalesce(func.sum(cash_flow), 0),
+                func.coalesce(func.sum(cash_flow).filter(Fill.traded_at >= day_start), 0),
+            ).join(Order, Fill.order_id == Order.id)
+            .where(Order.user_id == user_id, Order.mode == "PAPER")
+        )).one()
 
         open_positions = (
             await db.execute(
@@ -422,7 +417,7 @@ class PaperBroker:
             )
         ).scalars().all()
 
-        equity = self.start_equity + realized - entry_fees
+        equity = self.start_equity + wallet_change
         margin_used = sum((D(p.margin_usd) for p in open_positions), D("0"))
         unrealized = D("0")
         marks: dict[str, Decimal] = {}

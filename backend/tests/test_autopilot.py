@@ -38,13 +38,13 @@ async def _seed_price(symbol: str, price: str) -> None:
         await db.commit()
 
 
-async def _make_intent(user_id, *, notional: str = "1000", stop: str = "49000", tp: str = "52000"):
+async def _make_intent(user_id, *, notional: str = "1000", stop: str = "49000", tp: str = "52000", direction: str = "LONG"):
     async with get_sessionmaker()() as db:
         intent = TradeIntent(
             intent_key=f"test-{utcnow().timestamp()}-{user_id}",
             symbol="BTCUSDT",
-            side="BUY",
-            position_side="LONG",
+            side="BUY" if direction == "LONG" else "SELL",
+            position_side=direction,
             notional_usd=D(notional),
             requested_leverage=5,
             stop_loss=D(stop) if stop else None,
@@ -135,29 +135,36 @@ async def test_paper_broker_close_take_profit(trader_user):
         exit_price = D("52000") * D("0.9998")  # SELL slips down
         qty = D("1000") / entry
         expected_gross = (exit_price - entry) * qty
-        expected_fee = exit_price * qty * D("0.0004")
+        expected_fee = (exit_price + entry) * qty * D("0.0004")
+        assert D(outcome.fee_usd) == pytest.approx(expected_fee, abs=D("1e-9"))
         assert D(outcome.pnl_usd) == pytest.approx(expected_gross - expected_fee, rel=D("0.001"))
         assert outcome.exit_reason == "TP"
         assert outcome.r_multiple is not None and D(outcome.r_multiple) > 0
 
 
-async def test_close_due_positions_stop_loss(trader_user):
+@pytest.mark.parametrize(("direction", "stop", "gap", "slip"), [
+    ("LONG", "49500", "49000", "0.9998"), ("SHORT", "50500", "51000", "1.0002"),
+])
+async def test_close_due_positions_stop_loss(trader_user, direction, stop, gap, slip):
     await _seed_price("BTCUSDT", "50000")
-    intent, decision = await _make_intent(trader_user.id, stop="49500", tp="52000")
+    intent, decision = await _make_intent(trader_user.id, stop=stop, tp=None, direction=direction)
     broker = PaperBroker(get_sessionmaker())
     async with get_sessionmaker()() as db:
         assert await broker.submit_entry(db, intent, decision) is not None
         await db.commit()
 
     # Price drops through the stop.
-    await _seed_price("BTCUSDT", "49400")
+    await _seed_price("BTCUSDT", gap)
     closed = await close_due_positions_and_record(get_sessionmaker(), None)  # type: ignore[arg-type]
     assert closed == 1
     async with get_sessionmaker()() as db:
         position = (await db.execute(select(PaperPosition))).scalar_one()
         assert position.status == "CLOSED" and position.exit_reason == "SL"
         outcome = (await db.execute(select(TradeOutcome))).scalar_one()
+        assert D(outcome.exit_price) == D(gap) * D(slip)
         assert D(outcome.pnl_usd) < 0
+        snapshot = await db.scalar(select(AccountSnapshot).order_by(AccountSnapshot.captured_at.desc()).limit(1))
+        assert snapshot.daily_realized_pnl == pytest.approx(outcome.pnl_usd, abs=D("1e-7"))
 
 
 async def test_close_due_positions_timeout(trader_user):
@@ -1151,3 +1158,70 @@ async def test_agent_adjustment_verifies_new_protection_before_cancel(settings, 
     assert (replay.take_profit if take_profit else replay.stop_loss) == target
     async with factory() as db:
         assert (await db.get(Order, old_order.id)).status == "CANCELED"
+
+
+async def test_concurrent_paper_closes_book_one_outcome(trader_user):
+    await _seed_price("BTCUSDT", "50000")
+    intent, decision = await _make_intent(trader_user.id)
+    broker = PaperBroker(get_sessionmaker())
+    async with get_sessionmaker()() as db:
+        await broker.submit_entry(db, intent, decision)
+        await db.commit()
+
+    both_loaded = asyncio.Barrier(2)
+
+    async def close():
+        async with get_sessionmaker()() as db:
+            pos = await db.scalar(select(PaperPosition).where(PaperPosition.intent_id == intent.id))
+            await both_loaded.wait()
+            try:
+                await broker.close_position(db, pos, exit_price=D("50000"), reason="MANUAL")
+            except ValueError as exc:
+                assert "already closed" in str(exc)
+                return False
+            await db.commit()
+            return True
+
+    assert sorted(await asyncio.wait_for(asyncio.gather(close(), close()), timeout=10)) == [False, True]
+    async with get_sessionmaker()() as db:
+        assert len((await db.scalars(select(TradeOutcome))).all()) == 1
+        assert len((await db.scalars(select(Order).where(Order.purpose == "EXIT"))).all()) == 1
+
+
+async def test_paper_outcome_migration_round_trip_uses_recorded_commissions(trader_user):
+    from pathlib import Path
+
+    from alembic.config import Config
+    from alembic.migration import MigrationContext
+    from alembic.operations import Operations
+    from alembic.script import ScriptDirectory
+
+    await _seed_price("BTCUSDT", "50000")
+    intent, decision = await _make_intent(trader_user.id)
+    broker = PaperBroker(get_sessionmaker())
+    async with get_sessionmaker()() as db:
+        await broker.submit_entry(db, intent, decision)
+        position = await db.scalar(select(PaperPosition).where(PaperPosition.intent_id == intent.id))
+        outcome = await broker.close_position(db, position, exit_price=D("50010"), reason="MANUAL")
+        await db.flush()
+        await db.refresh(outcome)
+        expected = (outcome.pnl_usd, outcome.fee_usd, outcome.r_multiple)
+        config = Config()
+        config.set_main_option("script_location", str(Path(__file__).parents[1] / "alembic"))
+        migration = ScriptDirectory.from_config(config).get_revision("e319c6f2987a").module
+
+        def apply(connection, operation):
+            with Operations.context(MigrationContext.configure(connection)):
+                operation()
+
+        connection = await db.connection()
+        await connection.run_sync(apply, migration.downgrade)
+        await db.refresh(outcome)
+        assert outcome.pnl_usd > expected[0]
+        assert outcome.fee_usd < expected[1]
+        for _ in range(2):
+            await connection.run_sync(apply, migration.upgrade)
+            await db.refresh(outcome)
+            assert outcome.pnl_usd == pytest.approx(expected[0], abs=D("0.0000001"))
+            assert outcome.fee_usd == pytest.approx(expected[1], abs=D("0.0000001"))
+            assert outcome.r_multiple == expected[2]

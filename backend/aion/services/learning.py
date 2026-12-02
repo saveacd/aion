@@ -55,7 +55,7 @@ async def close_due_positions_and_record(
     async with session_factory() as db:
         positions = (
             await db.execute(
-                select(PaperPosition).where(PaperPosition.status == "OPEN")
+                select(PaperPosition).where(PaperPosition.status == "OPEN").order_by(PaperPosition.id)
             )
         ).scalars().all()
         if not positions:
@@ -85,12 +85,12 @@ async def close_due_positions_and_record(
             reason: str | None = None
             if position.position_side == "LONG":
                 if position.stop_loss is not None and mark <= D(position.stop_loss):
-                    exit_price, reason = D(position.stop_loss), "SL"
+                    exit_price, reason = mark, "SL"
                 elif position.take_profit is not None and mark >= D(position.take_profit):
                     exit_price, reason = D(position.take_profit), "TP"
             else:
                 if position.stop_loss is not None and mark >= D(position.stop_loss):
-                    exit_price, reason = D(position.stop_loss), "SL"
+                    exit_price, reason = mark, "SL"
                 elif position.take_profit is not None and mark <= D(position.take_profit):
                     exit_price, reason = D(position.take_profit), "TP"
             if reason is None:
