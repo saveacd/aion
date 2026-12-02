@@ -141,6 +141,10 @@ class PaperBroker:
         The caller owns the transaction (commit). Idempotent via the intent key:
         a second call for the same intent returns the existing order.
         """
+        if intent.strategy_id is not None and intent.user_id is not None:
+            from aion.exchange.venue import lock_strategy_budget_ledger
+
+            await lock_strategy_budget_ledger(db, intent.user_id, "PAPER")
         existing = await db.scalar(
             select(Order).where(Order.client_order_id == paper_client_order_id(intent.intent_key))
         )
@@ -157,6 +161,14 @@ class PaperBroker:
         else:
             quantity = D(intent.notional_usd) / fill_price
         notional = quantity * fill_price
+        from aion.services.strategy_budgets import entry_budget_rejection
+
+        budget_rejection = await entry_budget_rejection(db, intent, notional)
+        if budget_rejection is not None:
+            intent.status = "REJECTED"
+            intent.rejection_code = budget_rejection
+            intent.rejection_detail = {"reason_codes": [budget_rejection]}
+            return None
         commission = self._fee(notional)
         now = utcnow()
 

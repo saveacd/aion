@@ -227,6 +227,9 @@ class AionRepository(
     suspend fun systemVenues(): ApiResult<JsonObject> =
         safe { api.api().systemVenues() }
 
+    suspend fun strategyBudgets(mode: String? = null): ApiResult<JsonObject> =
+        safe { api.api().strategyBudgets(mode) }
+
     suspend fun autonomousLoopStatus(symbol: String = "BTCUSDT", interval: String = "15m"): ApiResult<JsonObject> =
         safe { api.api().autonomousLoopStatus(symbol, interval) }
 

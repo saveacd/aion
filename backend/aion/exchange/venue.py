@@ -10,13 +10,14 @@ research, strategy, or risk modules.
 from __future__ import annotations
 
 import json
+import uuid
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from decimal import ROUND_DOWN, Decimal
 from enum import StrEnum
 from typing import Any, Protocol
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 
 from aion.exchange.symbols import SymbolRules
@@ -465,6 +466,27 @@ def allocate_multi_strategy_budgets(
     }
 
 
+def _strategy_budget_ledger_key(user_scope: str, mode: str) -> str:
+    # Retain the original key for PAPER plans written by older clients.
+    suffix = "" if mode == "PAPER" else f".{mode}"
+    return f"{_BUDGET_LEDGER_KEY}.{user_scope}{suffix}"
+
+
+async def lock_strategy_budget_ledger(db: Any, user_scope: str | uuid.UUID, mode: str) -> Any:
+    """Serialize allocation and consumption, even before the first plan exists."""
+    from aion.models.auth import SystemSetting
+
+    key = _strategy_budget_ledger_key(str(user_scope), mode)
+    await db.execute(select(func.pg_advisory_xact_lock(func.hashtextextended(key, 0))))
+    return await db.get(SystemSetting, key, populate_existing=True)
+
+
+async def load_strategy_budget_ledger(db: Any, user_scope: uuid.UUID, mode: str) -> Any:
+    from aion.models.auth import SystemSetting
+
+    return await db.get(SystemSetting, _strategy_budget_ledger_key(str(user_scope), mode), populate_existing=True)
+
+
 async def reserve_strategy_budgets(
     db: Any,
     requests: Sequence[StrategyBudgetRequest],
@@ -473,16 +495,17 @@ async def reserve_strategy_budgets(
     account_daily_loss_limit_usd: Decimal,
     user_scope: str = "global",
     outside_reserved_exposure_usd: Decimal = D("0"),
+    mode: str = "PAPER",
 ) -> dict[str, Any]:
     """Atomically reserve strategy budgets in a DB-backed ledger under row lock (A06)."""
-    ledger_key = f"{_BUDGET_LEDGER_KEY}.{user_scope}"
-    row = await _lock_setting(db, ledger_key, {})
-    ledger = _read_budget_ledger(row.value)
+    await lock_strategy_budget_ledger(db, user_scope, mode)
+    row = await _lock_setting(db, _strategy_budget_ledger_key(user_scope, mode), {})
+    ledger = read_budget_ledger(row.value)
 
     req_keys = {allocation_key(r.strategy_id, r.venue_id, r.symbol) for r in requests}
     ledger = {key: value for key, value in ledger.items() if key not in req_keys}
     existing_reserved = sum(
-        (D(entry["granted_exposure_usd"]) for entry in ledger.values()),
+        (D(entry.get("exposure_limit_usd", entry["granted_exposure_usd"])) for entry in ledger.values()),
         outside_reserved_exposure_usd,
     )
     existing_daily_loss = sum(
@@ -505,6 +528,7 @@ async def reserve_strategy_budgets(
 
     for key, alloc in result["allocations_by_market"].items():
         if D(alloc["granted_exposure_usd"]) > 0:
+            alloc["exposure_limit_usd"] = str(D(alloc["current_exposure_usd"]) + D(alloc["granted_exposure_usd"]))
             ledger[key] = alloc
         else:
             ledger.pop(key, None)
@@ -515,7 +539,7 @@ async def reserve_strategy_budgets(
     return result
 
 
-def _read_budget_ledger(raw: object) -> dict[str, dict[str, str]]:
+def read_budget_ledger(raw: object) -> dict[str, dict[str, str]]:
     from decimal import InvalidOperation
 
     data = json.loads(raw) if isinstance(raw, str) else raw
@@ -523,7 +547,10 @@ def _read_budget_ledger(raw: object) -> dict[str, dict[str, str]]:
         raise ValueError("Invalid venue budget ledger")
     for entry in data.values():
         try:
-            values = [D(entry[key]) for key in ("granted_exposure_usd", "daily_loss_budget_usd")]
+            values = [
+                D(entry["granted_exposure_usd"]), D(entry["daily_loss_budget_usd"]),
+                D(entry.get("exposure_limit_usd", entry["granted_exposure_usd"])),
+            ]
         except (TypeError, KeyError, InvalidOperation) as exc:
             raise ValueError("Invalid venue budget reservation") from exc
         if any(not value.is_finite() or value < 0 for value in values):
@@ -538,17 +565,13 @@ async def release_strategy_budget(
     venue_id: str,
     symbol: str,
     user_scope: str = "global",
+    mode: str = "PAPER",
 ) -> bool:
     """Release a reserved budget entry on failure or strategy shutdown (A06)."""
-    from aion.models.auth import SystemSetting
-
-    ledger_key = f"{_BUDGET_LEDGER_KEY}.{user_scope}"
-    row = await db.scalar(
-        select(SystemSetting).where(SystemSetting.key == ledger_key).with_for_update()
-    )
+    row = await lock_strategy_budget_ledger(db, user_scope, mode)
     if row is None or not row.value:
         return False
-    ledger = _read_budget_ledger(row.value)
+    ledger = read_budget_ledger(row.value)
     key = allocation_key(strategy_id, venue_id, symbol)
     removed = ledger.pop(key, None) is not None
     if removed:

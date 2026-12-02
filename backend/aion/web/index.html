@@ -280,6 +280,7 @@ const S = {
   authMode: "login",
   apMode: "PAPER",
   loopTick: {busy: false, message: ""},
+  budgetMode: null,
 };
 
 /* ---------- utils ---------- */
@@ -317,6 +318,7 @@ function showLogin() {
   $("app").hidden = true; $("login").hidden = false;
   S.token = S.refresh = ""; S.me = null; S.features = [];
   S.loopTick = {busy: false, message: ""};
+  S.budgetMode = null;
   localStorage.removeItem("aion_token"); localStorage.removeItem("aion_refresh");
 }
 async function loadIdentity() {
@@ -968,8 +970,9 @@ async function loadAI() {
 /* ---------- risk ---------- */
 async function loadRisk() {
   const el = $("p-risk");
+  const requestedBudgetMode = S.budgetMode;
   try {
-    const [pol, events, decisions, sys, accountRisk, portRisk, obs, venuesRes, loopSnap] = await Promise.all([
+    const [pol, events, decisions, sys, accountRisk, portRisk, obs, venuesRes, loopSnap, budgets] = await Promise.all([
       api("/risk/policy").catch(() => null),
       api("/risk/events?limit=10").catch(() => ({ items: [] })),
       api("/risk/decisions?limit=10").catch(() => ({ items: [] })),
@@ -979,7 +982,9 @@ async function loadRisk() {
       api("/system/observability").catch(() => null),
       api("/system/venues").catch(() => null),
       api("/system/autonomous-loop").catch(() => null),
+      api("/system/venues/strategy-budgets" + (requestedBudgetMode ? "?mode=" + encodeURIComponent(requestedBudgetMode) : "")).catch(() => null),
     ]);
+    if (requestedBudgetMode !== S.budgetMode) return;
     const p = pol?.policy;
     const ctl = sys?.controls;
     el.innerHTML = `
@@ -1048,6 +1053,16 @@ async function loadRisk() {
             <div class="li-sub">支持做空:${v.supports_short ? "是" : "否"} · 保护单:${v.supports_algo_protection ? "是" : "否"}${v.isolation_reason ? " · " + esc(v.isolation_reason) : ""}</div>
             ${S.me?.is_admin ? `<button class="btn small secondary" style="margin-top:6px" onclick="toggleVenueIsolation('${esc(v.venue_id)}', ${!v.isolated})">${v.isolated ? "解除隔离" : "隔离市场"}</button>` : ""}
           </div>`).join("") : ""}
+      </div>
+      <div class="card"><h2>策略预算占用</h2>
+        <label for="budget-mode" class="li-sub">交易模式</label>
+        <select id="budget-mode" onchange="S.budgetMode=this.value; loadRisk()">
+          ${["PAPER","TESTNET","MAINNET"].map(mode => `<option value="${mode}" ${mode === (S.budgetMode || budgets?.mode || "PAPER") ? "selected" : ""}>${mode}</option>`).join("")}
+        </select>
+        ${!budgets ? '<div class="mutedbox">预算账本暂不可用</div>' :
+          (!budgets.items.length ? '<div class="mutedbox">此模式暂无策略预算</div>' : budgets.items.map(item => `
+            <div class="list-item"><b>${esc(item.symbol || "—")} · ${esc(item.venue_id || "—")}</b>
+            <div class="li-sub">${esc(item.strategy_id || "—")} · ${item.usage_verified ? money(item.occupied_exposure_usd) : "占用未核实"} / ${money(item.exposure_limit_usd)}</div></div>`).join(""))}
       </div>
       <div class="card"><h2>AION 3.0 自主闭环状态（PHASE 09）</h2>
         ${loopSnap ? `<div class="li-sub">总体状态：<b>${esc(loopSnap.overall_status)}</b> · 版本 ${esc(loopSnap.version)} · 风控强制：${loopSnap.safety_invariants?.risk_engine_enforced ? "是" : "否"} · 禁止直接下单：${loopSnap.safety_invariants?.direct_order_execution_enabled ? "否" : "是"}</div>

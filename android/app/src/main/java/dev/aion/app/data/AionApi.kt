@@ -237,6 +237,9 @@ interface AionApi {
     @GET("api/v1/system/venues")
     suspend fun systemVenues(): JsonObject
 
+    @GET("api/v1/system/venues/strategy-budgets")
+    suspend fun strategyBudgets(@Query("mode") mode: String? = null): JsonObject
+
     @GET("api/v1/system/autonomous-loop")
     suspend fun autonomousLoopStatus(
         @Query("symbol") symbol: String = "BTCUSDT",

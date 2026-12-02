@@ -217,6 +217,7 @@ gradle assembleDebug
 | 档案与谱系 | `GET /factors/qd-archive`、`GET /agents/lineage` | 查询 QD 优胜档案与全链路研究谱系 |
 | 策略与竞技 | `GET /research-lab/compare`、`GET /research-lab/arena` | 策略横向对比与 Champion–Challenger 排行 |
 | 组合风控 | `GET /risk/portfolio`、`POST /risk/stress-test` | 组合 VaR/ES 相关性与五情景压力测试 |
+| 策略预算 | `POST /system/venues/allocate-budgets`、`GET /system/venues/strategy-budgets?mode=TESTNET` | 按交易模式分配额度并查看订单与仓位占用 |
 | 归因与闭环 | `POST /learning/attribution?symbol=...`、`POST /system/autonomous-loop/tick` | 触发交易归因立项与 3.0 安全闭环巡检 |
 | 观测与市场 | `GET /system/observability`、`GET /system/venues` | 滚动 24h 生产告警与多市场隔离控制 |
 

@@ -1,6 +1,8 @@
 package dev.aion.app.ui.screens
 
 import androidx.compose.foundation.background
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
@@ -18,6 +20,7 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
@@ -47,6 +50,7 @@ import dev.aion.app.ui.formatTime
 import dev.aion.app.ui.theme.AionColors
 import androidx.lifecycle.viewModelScope
 import dev.aion.app.data.ApiResult
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.serialization.json.JsonArray
@@ -59,6 +63,9 @@ class SystemViewModel(container: AppContainer) : BaseViewModel(container) {
     val status = MutableStateFlow(Loadable<SystemStatusDto>())
     val observability = MutableStateFlow(Loadable<JsonObject>())
     val venues = MutableStateFlow(Loadable<JsonObject>())
+    val budgets = MutableStateFlow(Loadable<JsonObject>())
+    private var budgetMode: String? = null
+    private var budgetJob: Job? = null
     val autonomousLoop = MutableStateFlow(Loadable<JsonObject>())
     val loopTickBusy = MutableStateFlow(false)
     val loopTickResult = MutableStateFlow<String?>(null)
@@ -71,7 +78,19 @@ class SystemViewModel(container: AppContainer) : BaseViewModel(container) {
         load(status) { container.repository.systemStatus() }
         load(observability) { container.repository.systemObservability() }
         load(venues) { container.repository.systemVenues() }
+        refreshBudgets()
         load(autonomousLoop) { container.repository.autonomousLoopStatus() }
+    }
+
+    fun selectBudgetMode(mode: String) {
+        budgetMode = mode
+        refreshBudgets()
+    }
+
+    private fun refreshBudgets() {
+        budgetJob?.cancel()
+        val requestedMode = budgetMode
+        budgetJob = load(budgets) { container.repository.strategyBudgets(requestedMode) }
     }
 
     fun triggerLoopTick() {
@@ -110,6 +129,7 @@ fun SystemScreen(container: AppContainer, onNavigate: (String) -> Unit) {
     val state by vm.status.collectAsState()
     val obsState by vm.observability.collectAsState()
     val venuesState by vm.venues.collectAsState()
+    val budgetState by vm.budgets.collectAsState()
     val loopState by vm.autonomousLoop.collectAsState()
     val loopTickBusy by vm.loopTickBusy.collectAsState()
     val loopTickResult by vm.loopTickResult.collectAsState()
@@ -257,6 +277,33 @@ fun SystemScreen(container: AppContainer, onNavigate: (String) -> Unit) {
                     ) {
                         Text("前往设置")
                     }
+                }
+            }
+        }
+
+        item {
+            AionCard {
+                SectionHeader(title = "策略预算占用", subtitle = "按交易模式查看已分配额度")
+                val data = budgetState.data
+                val mode = (data?.get("mode") as? JsonPrimitive)?.contentOrNull
+                Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    listOf("PAPER", "TESTNET", "MAINNET").forEach { item ->
+                        OutlinedButton(onClick = { vm.selectBudgetMode(item) }, enabled = mode != item) {
+                            Text(item)
+                        }
+                    }
+                }
+                budgetState.error?.let { Text(it, color = AionColors.Muted) }
+                val items = (data?.get("items") as? JsonArray).orEmpty()
+                if (items.isEmpty()) Text(if (data == null) "预算账本暂不可用" else "此模式暂无策略预算")
+                items.forEach { element ->
+                    val item = element as? JsonObject ?: return@forEach
+                    val symbol = (item["symbol"] as? JsonPrimitive)?.contentOrNull ?: "—"
+                    val venue = (item["venue_id"] as? JsonPrimitive)?.contentOrNull ?: "—"
+                    val occupied = (item["occupied_exposure_usd"] as? JsonPrimitive)?.contentOrNull ?: "占用未核实"
+                    val cap = (item["exposure_limit_usd"] as? JsonPrimitive)?.contentOrNull ?: "—"
+                    val strategy = (item["strategy_id"] as? JsonPrimitive)?.contentOrNull?.take(12) ?: "—"
+                    KeyValueRow("$symbol · $venue · $strategy", "$occupied / $cap USD")
                 }
             }
         }

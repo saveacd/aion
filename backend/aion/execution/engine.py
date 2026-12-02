@@ -47,7 +47,7 @@ PROTECTIVE_TYPES = frozenset({"STOP", "STOP_MARKET"})
 _SENSITIVE_KEYS = frozenset({"signature", "apiKey", "api_key", "secret", "apiSecret"})
 
 
-def _pending_amendments() -> Select[tuple[OrderEvent]]:
+def pending_amendment_events() -> Select[tuple[OrderEvent]]:
     result = aliased(OrderEvent)
     finished = select(result.id).where(
         result.order_id == OrderEvent.order_id,
@@ -193,9 +193,24 @@ class ExecutionEngine:
                 await session.commit()
                 return order
 
+            reference = order.price or _as_optional_decimal(getattr(intent, "entry_price", None))
+            if order.purpose == "ENTRY":
+                from aion.services.strategy_budgets import entry_budget_rejection
+
+                budget_rejection = await entry_budget_rejection(
+                    session, intent, order.quantity * (reference or D0), replacing_order_id=order.id,
+                )
+                if budget_rejection is not None:
+                    order.error_code = budget_rejection
+                    await self._transition(
+                        session, order, OrderState.REJECTED, "BUDGET_REJECTED", {"reason": budget_rejection},
+                    )
+                    await session.commit()
+                    return order
             await self._transition(session, order, OrderState.VALIDATED, "VALIDATED")
             await self._transition(
-                session, order, OrderState.SUBMITTED, "SUBMIT_REQUEST", {"attempt": attempt}
+                session, order, OrderState.SUBMITTED, "SUBMIT_REQUEST",
+                {"attempt": attempt, "reference_price": str(reference) if reference is not None else None},
             )
             order.submit_attempts = attempt
             order.submitted_at = _utcnow()
@@ -445,7 +460,7 @@ class ExecutionEngine:
             OrderState.SUBMITTED, OrderState.UNKNOWN, OrderState.CANCEL_PENDING,
             OrderState.ACKNOWLEDGED, OrderState.PARTIALLY_FILLED,
         }
-        pending = _pending_amendments().where(OrderEvent.order_id == Order.id).correlate(Order).exists()
+        pending = pending_amendment_events().where(OrderEvent.order_id == Order.id).correlate(Order).exists()
         managed_request = select(OrderEvent.id).where(
             OrderEvent.order_id == Order.id, OrderEvent.event_type.in_(("EXIT_REQUEST", "PROTECTION_REQUEST")),
         ).correlate(Order).exists()
@@ -463,7 +478,7 @@ class ExecutionEngine:
                 if order is None or order.user_id != user_id or order.mode != mode:
                     continue
                 claim = await session.scalar(
-                    _pending_amendments().where(OrderEvent.order_id == order.id)
+                    pending_amendment_events().where(OrderEvent.order_id == order.id)
                     .order_by(OrderEvent.created_at.desc(), OrderEvent.id.desc()).limit(1)
                 )
                 if claim is not None:

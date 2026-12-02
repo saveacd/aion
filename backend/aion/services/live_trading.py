@@ -1389,9 +1389,11 @@ async def _apply_live_exit(
             quote_quantity=delta_quote, commission=fee, commission_asset="USDT",
             realized_pnl=pnl, is_maker=False, traded_at=utcnow(),
         ))
+        payload = {"position_id": str(position.id), "quantity": str(delta)}
+        if not closes:
+            payload["partial_realized_pnl"] = str(pnl)
         db.add(OrderEvent(
-            order_id=order.id, event_type="EXIT_FILL_ACCOUNTED", to_status=order.status,
-            payload={"position_id": str(position.id), "quantity": str(delta)},
+            order_id=order.id, event_type="EXIT_FILL_ACCOUNTED", to_status=order.status, payload=payload,
         ))
         if order.risk_decision_id is not None:
             await db.execute(

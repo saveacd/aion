@@ -22,6 +22,7 @@ from aion.api.deps import (
 )
 from aion.core.config import TradingMode
 from aion.core.db import get_engine
+from aion.core.errors import AppError, ErrorCode
 from aion.core.redis import ping as redis_ping
 from aion.models.account import SystemEvent, TradingControlState
 from aion.models.auth import ExchangeAccount
@@ -261,6 +262,7 @@ class BudgetItemIn(AionModel):
 
 
 class BudgetAllocationIn(AionModel):
+    mode: TradingMode = TradingMode.PAPER
     account_max_exposure_usd: float = Field(default=3000.0, gt=0.0, le=1_000_000.0)
     account_daily_loss_limit_usd: float = Field(default=100.0, gt=0.0, le=100_000.0)
     existing_reserved_exposure_usd: float = Field(default=0.0, ge=0.0, le=1_000_000.0)
@@ -370,19 +372,38 @@ async def post_allocate_strategy_budgets(
     """Atomically allocate and persist non-overlapping multi-strategy budgets (A06)."""
     from decimal import Decimal
 
-    from aion.exchange.venue import StrategyBudgetRequest, reserve_strategy_budgets
+    from aion.exchange.venue import (
+        StrategyBudgetRequest,
+        lock_strategy_budget_ledger,
+        reserve_strategy_budgets,
+    )
+    from aion.services.strategy_budgets import strategy_budget_usage
 
-    reqs = [
-        StrategyBudgetRequest(
-            strategy_id=item.strategy_id,
+    mode = payload.mode.value
+    await lock_strategy_budget_ledger(db, user.id, mode)
+    reqs = []
+    for item in payload.requests:
+        declared = Decimal(str(item.current_exposure_usd))
+        # Symbolic strategy labels remain supported for planning; orders carry UUIDs.
+        try:
+            strategy_id = uuid.UUID(item.strategy_id)
+        except ValueError:
+            strategy_id = None
+        if strategy_id is not None and item.venue_id == "binance_usdm":
+            usage = await strategy_budget_usage(
+                db, user_id=user.id, mode=mode, strategy_id=strategy_id, symbol=item.symbol.upper(),
+            )
+            if not usage.verified:
+                raise AppError(ErrorCode.CONFLICT, "Strategy order exposure could not be verified.")
+            declared = max(declared, usage.exposure)
+        reqs.append(StrategyBudgetRequest(
+            strategy_id=str(strategy_id) if strategy_id is not None else item.strategy_id,
             venue_id=item.venue_id,
             symbol=item.symbol,
             priority_score=item.priority_score,
             requested_exposure_usd=Decimal(str(item.requested_exposure_usd)),
-            current_exposure_usd=Decimal(str(item.current_exposure_usd)),
-        )
-        for item in payload.requests
-    ]
+            current_exposure_usd=declared,
+        ))
     result = await reserve_strategy_budgets(
         db,
         reqs,
@@ -390,10 +411,53 @@ async def post_allocate_strategy_budgets(
         account_daily_loss_limit_usd=Decimal(str(payload.account_daily_loss_limit_usd)),
         user_scope=str(user.id),
         outside_reserved_exposure_usd=Decimal(str(payload.existing_reserved_exposure_usd)),
+        mode=mode,
     )
     await db.commit()
-    return result
+    return {**result, "mode": mode}
 
+
+
+@router.get("/venues/strategy-budgets")
+async def get_strategy_budgets(
+    db: DbSession, settings: SettingsDep, user: CurrentUser,
+    mode: TradingMode | None = None,
+    limit: int = Query(default=20, ge=1, le=50),
+    offset: int = Query(default=0, ge=0),
+) -> dict[str, Any]:
+    """Return the caller's allocated and occupied strategy exposure by account mode."""
+    from aion.exchange.venue import load_strategy_budget_ledger, read_budget_ledger
+    from aion.services.strategy_budgets import strategy_budget_usage
+
+    mode_name = (mode or settings.resolve_trading_mode()).value
+    row = await load_strategy_budget_ledger(db, user.id, mode_name)
+    try:
+        ledger = {} if row is None else read_budget_ledger(row.value)
+    except ValueError as exc:
+        raise AppError(ErrorCode.CONFLICT, "Strategy budget plan could not be verified.") from exc
+    items = []
+    for key, plan in sorted(ledger.items())[offset:offset + limit]:
+        usage = None
+        if plan.get("venue_id") == "binance_usdm" and plan.get("symbol"):
+            try:
+                strategy_id = uuid.UUID(plan["strategy_id"])
+            except (KeyError, ValueError):
+                strategy_id = None
+            if strategy_id is not None:
+                usage = await strategy_budget_usage(
+                    db, user_id=user.id, mode=mode_name, strategy_id=strategy_id, symbol=plan["symbol"],
+                )
+        items.append({
+            "key": key,
+            "strategy_id": plan.get("strategy_id"),
+            "venue_id": plan.get("venue_id"),
+            "symbol": plan.get("symbol"),
+            "exposure_limit_usd": plan.get("exposure_limit_usd", plan["granted_exposure_usd"]),
+            "daily_loss_budget_usd": plan["daily_loss_budget_usd"],
+            "occupied_exposure_usd": str(usage.exposure) if usage and usage.verified else None,
+            "usage_verified": bool(usage and usage.verified),
+        })
+    return {"mode": mode_name, "configured": row is not None, "total": len(ledger), "items": items}
 
 
 class AutonomousLoopTickRequest(AionModel):

@@ -703,8 +703,8 @@ async def _analyze_symbol(
                             .where(AgentRun.id == run_id)
                             .values(intent_id=intent_id)
                         )
-                        await exec_db.commit()
                         filled = True
+                    await exec_db.commit()
         elif mode in LIVE_MODES:
             rejected = None
             try:
@@ -716,8 +716,10 @@ async def _analyze_symbol(
                 logger.warning("live execution refused: %s", exc)
                 rejected = "EXECUTION_BLOCKED"
                 order = None
-            if order is None:
-                code = rejected or "EXCHANGE_ACCOUNT_UNAVAILABLE"
+            if order is None or order.status == "REJECTED":
+                code = (order.error_code or "ORDER_REJECTED") if order is not None else (
+                    rejected or "EXCHANGE_ACCOUNT_UNAVAILABLE"
+                )
                 async with session_factory() as exec_db:
                     await exec_db.execute(
                         update(TradeIntent).where(TradeIntent.id == intent_id, TradeIntent.status == "APPROVED")
