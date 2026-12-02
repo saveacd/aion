@@ -293,6 +293,8 @@ async def get_observability(
     runbook = build_release_and_incident_runbook(
         mainnet_unlocked=settings.mainnet_enabled,
         current_version=__version__,
+        release_frozen=settings.release_frozen,
+        canary_cap=settings.mainnet_canary_notional_usd,
     )
     return {
         "status": "critical" if any(a["severity"] == "CRITICAL" for a in alerts) else ("warn" if alerts else "ok"),

@@ -1034,6 +1034,8 @@ async function loadRisk() {
       <div class="card"><h2>多市场隔离与生产观测（v2.20–v2.21）</h2>
         ${obs ? `<div class="kv">
           <span class="k">观测状态</span><span class="v">${esc(obs.status)}</span>
+          <span class="k">主网发布冻结</span><span class="v">${obs.runbook?.release_frozen ? "已启用" : "未启用"}</span>
+          <span class="k">主网灰度敞口上限</span><span class="v">${obs.runbook?.mainnet_canary_notional_cap_usd != null ? money(obs.runbook.mainnet_canary_notional_cap_usd) : "未配置"}</span>
           <span class="k">最大行情延迟</span><span class="v">${n(obs.metrics?.market_staleness_max_seconds ?? -1, 1)}s</span>
           <span class="k">滚动 24h 模型花费</span><span class="v">${money(obs.metrics?.model_cost_usd_24h ?? 0, 4)}</span>
           <span class="k">滚动 24h 拒单率</span><span class="v">${pct((obs.metrics?.order_rejection_rate_24h ?? 0) * 100, 2)}</span>

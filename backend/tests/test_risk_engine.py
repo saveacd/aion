@@ -262,3 +262,25 @@ def test_extreme_spread_blocks_entry() -> None:
     outcome = RiskEngine().evaluate(make_intent(), make_ctx(spread_bps=D("500")))
     assert not outcome.approved
     assert ReasonCode.SPREAD_TOO_WIDE in outcome.reason_codes
+
+
+def test_release_freeze_and_canary_are_enforced_only_for_mainnet_entries():
+    engine = RiskEngine()
+    holdings = (PositionView("ETHUSDT", "LONG", D("100")),)
+    ctx = make_ctx(
+        mode="MAINNET", mainnet_enabled=True, release_frozen=True,
+        mainnet_canary_notional_usd=D("550"), open_positions=holdings,
+    )
+    entry = engine.evaluate(make_intent(mode="MAINNET"), ctx)
+    assert ReasonCode.RELEASE_FROZEN in entry.reason_codes
+    assert ReasonCode.MAINNET_CANARY_LIMIT in entry.reason_codes
+    for kind in (IntentKind.REDUCE, IntentKind.EXIT):
+        assert engine.evaluate(make_intent(mode="MAINNET", kind=kind, side="SELL"), ctx).approved
+
+    ctx.release_frozen = False
+    ctx.mainnet_canary_notional_usd = D("600")
+    assert engine.evaluate(make_intent(mode="MAINNET"), ctx).approved
+    ctx.mode = "TESTNET"
+    ctx.release_frozen = True
+    ctx.mainnet_canary_notional_usd = D("1")
+    assert engine.evaluate(make_intent(mode="TESTNET"), ctx).approved

@@ -809,8 +809,11 @@ async def execute_live_entry(
         or decision.intent_id != intent.id or decision.mode != mode or intent.mode != mode
     ):
         raise PermissionError("live entry requires a matching approved account risk decision")
-    if mode == "MAINNET" and not settings.mainnet_enabled:
-        raise PermissionError("mainnet is disabled")
+    if mode == "MAINNET":
+        if not settings.mainnet_enabled:
+            raise PermissionError("mainnet is disabled")
+        if settings.release_frozen:
+            raise PermissionError("RELEASE_FROZEN")
     async with session_factory() as db:
         controls = await db.get(TradingControlState, 1)
         if controls is not None and (controls.emergency_stop or controls.stop_new_trades or controls.pause_ai):

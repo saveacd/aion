@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from decimal import Decimal
 from enum import StrEnum
 from functools import lru_cache
 from pathlib import Path
@@ -60,6 +61,8 @@ class Settings(BaseSettings):
     # --- trading safety ---
     trading_mode: TradingMode = TradingMode.PAPER
     mainnet_enabled: bool = False
+    release_frozen: bool = False
+    mainnet_canary_notional_usd: Decimal | None = Field(default=None, gt=0)
     require_totp_for_mainnet: bool = True
     # 公开注册：默认开启，适合面向大众的部署；私有部署可用环境变量关闭。
     registration_enabled: bool = True
@@ -88,6 +91,11 @@ class Settings(BaseSettings):
     # --- market data ---
     market_stale_seconds: int = 90
     candle_retention_days: int = 90
+
+    @field_validator("mainnet_canary_notional_usd", mode="before")
+    @classmethod
+    def blank_canary_cap(cls, value):
+        return None if value == "" else value
 
     @field_validator("cors_origins", "default_symbols", mode="before")
     @classmethod

@@ -29,6 +29,8 @@ class ReasonCode(StrEnum):
     INTENT_EXPIRED = "INTENT_EXPIRED"
     MODE_NOT_ALLOWED = "MODE_NOT_ALLOWED"
     MAINNET_DISABLED = "MAINNET_DISABLED"
+    RELEASE_FROZEN = "RELEASE_FROZEN"
+    MAINNET_CANARY_LIMIT = "MAINNET_CANARY_LIMIT"
     EMERGENCY_STOP = "EMERGENCY_STOP"
     STOP_NEW_TRADES = "STOP_NEW_TRADES"
     AI_PAUSED = "AI_PAUSED"
@@ -68,6 +70,7 @@ HARD_BLOCK_CODES = frozenset(
         ReasonCode.INTENT_EXPIRED,
         ReasonCode.MODE_NOT_ALLOWED,
         ReasonCode.MAINNET_DISABLED,
+        ReasonCode.RELEASE_FROZEN,
         ReasonCode.EMERGENCY_STOP,
         ReasonCode.STOP_NEW_TRADES,
         ReasonCode.RECONCILIATION_BLOCKING,
@@ -167,6 +170,8 @@ class ControlsView:
 class RiskContext:
     mode: str = "PAPER"
     mainnet_enabled: bool = False
+    release_frozen: bool = False
+    mainnet_canary_notional_usd: Decimal | None = None
     limits: RiskLimits = field(default_factory=RiskLimits)
     allowed_symbols: Sequence[str] = ()
     equity_usd: Decimal = D("0")
@@ -253,6 +258,8 @@ class RiskEngine:
 
         # --- 3. controls (entries only) -----------------------------------
         if is_entry:
+            if ctx.mode == "MAINNET" and ctx.release_frozen:
+                codes.append(ReasonCode.RELEASE_FROZEN)
             if ctx.controls.emergency_stop:
                 codes.append(ReasonCode.EMERGENCY_STOP)
             if ctx.controls.stop_new_trades:
@@ -291,6 +298,12 @@ class RiskEngine:
                 codes.append(ReasonCode.NOTIONAL_EXCEEDED)
 
             projected_total = ctx.current_notional + notional
+            if (
+                ctx.mode == "MAINNET"
+                and ctx.mainnet_canary_notional_usd is not None
+                and projected_total > ctx.mainnet_canary_notional_usd
+            ):
+                codes.append(ReasonCode.MAINNET_CANARY_LIMIT)
             if projected_total > limits.max_total_exposure_usd:
                 codes.append(ReasonCode.TOTAL_EXPOSURE_EXCEEDED)
 
@@ -409,6 +422,10 @@ class RiskEngine:
             },
             "exchange_connected": ctx.exchange_connected,
             "reconciliation_blocking": ctx.reconciliation_blocking,
+            "release_frozen": ctx.release_frozen,
+            "mainnet_canary_notional_usd": (
+                str(ctx.mainnet_canary_notional_usd) if ctx.mainnet_canary_notional_usd is not None else None
+            ),
             "venue_id": ctx.venue_id,
             "venue_isolated_reason": ctx.venue_isolated_reason,
             "portfolio_risk": portfolio_snap,

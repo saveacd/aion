@@ -286,6 +286,8 @@ async def build_context(
     ctx = RiskContext(
         mode=mode,
         mainnet_enabled=settings.mainnet_enabled,
+        release_frozen=settings.release_frozen,
+        mainnet_canary_notional_usd=settings.mainnet_canary_notional_usd,
         limits=limits,
         allowed_symbols=await _allowed_symbols(db, settings),
         equity_usd=D(snapshot.total_wallet_balance) if snapshot else D("0"),

@@ -309,19 +309,23 @@ def evaluate_production_alerts(
     return alerts
 
 
-def build_release_and_incident_runbook(*, mainnet_unlocked: bool, current_version: str) -> dict[str, Any]:
+def build_release_and_incident_runbook(
+    *, mainnet_unlocked: bool, current_version: str, release_frozen: bool = False,
+    canary_cap: Decimal | None = None,
+) -> dict[str, Any]:
     """Structured production Canary, Version Freeze, Rollback, and Human Takeover SOP."""
-    canary_cap = Decimal(os.environ.get("AION_MAINNET_CANARY_NOTIONAL_USD", "250"))
-    release_frozen = os.environ.get("AION_RELEASE_FROZEN", "false").lower() in ("true", "1", "yes")
+    canary_gate = "Configured notional cap + TOTP + hard RiskEngine"
+    if canary_cap is None:
+        canary_gate = "Configure a canary notional cap before this stage"
     return {
         "version": current_version,
         "mainnet_unlocked": mainnet_unlocked,
         "release_frozen": release_frozen,
-        "mainnet_canary_notional_cap_usd": str(canary_cap),
+        "mainnet_canary_notional_cap_usd": str(canary_cap) if canary_cap is not None else None,
         "canary_stages": [
             {"stage": "L3_PAPER", "gate": "14d + >=30 trades + positive net OOS/PAPER"},
             {"stage": "L4_TESTNET_SHADOW", "gate": "Zero reconciliation drift + protection handoff verified"},
-            {"stage": "L5_MAINNET_CANARY", "gate": f"Capped at ${canary_cap} notional + TOTP + hard RiskEngine"},
+            {"stage": "L5_MAINNET_CANARY", "gate": canary_gate},
         ],
         "human_takeover_steps": [
             "1. Engage EMERGENCY_STOP via POST /api/v1/system/controls (blocks all new entries immediately).",
