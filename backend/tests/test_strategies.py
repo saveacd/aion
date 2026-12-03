@@ -64,7 +64,7 @@ async def test_illegal_transition_is_conflict(client, auth_headers):
     assert "allowed" in response.json()["error"]["details"]
 
 
-async def test_lifecycle_reaches_active_with_version(client, auth_headers, login):
+async def test_lifecycle_reaches_active_with_version(client, auth_headers, login, observed_research_candidate, db_session):
     from conftest import _create_user
 
     await _create_user("reviewer", "Aion-Reviewer-Passw0rd!", is_admin=True)
@@ -73,9 +73,10 @@ async def test_lifecycle_reaches_active_with_version(client, auth_headers, login
     assert policy.status_code == 200, policy.text
     strategy = await _create_strategy(client, auth_headers)
     strategy_id = strategy["id"]
+    candidate, observation = await observed_research_candidate()
     version = await client.post(
         f"/api/v1/strategies/{strategy_id}/versions",
-        json={"params": {"fast": 9}, "risk_assumptions": {
+        json={"research_candidate_id": str(candidate.id), "risk_assumptions": {
             "max_leverage": 2, "max_position_notional_usd": 500, "max_drawdown_pct": 5,
             "stop_loss_pct": 2, "paper_max_drawdown_pct": 3, "paper_observation_days": 14,
             "paper_trade_count": 30, "oos_passed": True, "paper_pnl_positive": True,
@@ -92,6 +93,34 @@ async def test_lifecycle_reaches_active_with_version(client, auth_headers, login
 
     approval = {"state": "APPROVED", "version_id": version_id}
     assert (await client.post(endpoint, json=approval, headers=auth_headers)).status_code == 403
+    manual = await client.post(f"/api/v1/strategies/{strategy_id}/versions", headers=auth_headers,
+                               json={"params": {"fast": 9}, "risk_assumptions": version.json()["risk_assumptions"]})
+    unverified = await client.post(endpoint, json={"state": "APPROVED", "version_id": manual.json()["id"]}, headers=reviewer)
+    assert unverified.status_code == 409
+    assert "VERSION_RESEARCH_EVIDENCE_MISSING" in unverified.json()["error"]["details"]["failures"]
+    injected = await client.post(f"/api/v1/research-lab/paper/sessions/{observation.id}/trades", headers=auth_headers,
+                                 json={"symbol": "BTCUSDT", "side": "LONG", "entry_price": 1, "quantity": 1})
+    assert injected.status_code == 409
+    from sqlalchemy import select
+
+    from aion.models import AuditLog
+    from aion.models.research import PaperTradeRecord
+
+    trade = await db_session.scalar(select(PaperTradeRecord).where(PaperTradeRecord.session_id == observation.id).limit(1))
+    trade.status = "OPEN"
+    await db_session.commit()
+    too_short = await client.post(endpoint, json=approval, headers=reviewer)
+    assert too_short.status_code == 409
+    assert "PAPER_SAMPLE_TOO_SMALL" in too_short.json()["error"]["details"]["failures"]
+    trade.status = "CLOSED"
+    edited = AuditLog(actor="historical_test_user", action="paper_trade.closed", target=str(trade.id))
+    db_session.add(edited)
+    await db_session.commit()
+    contaminated = await client.post(endpoint, json=approval, headers=reviewer)
+    assert contaminated.status_code == 409
+    assert "MANUALLY_EDITED_PAPER_SESSION" in contaminated.json()["error"]["details"]["failures"]
+    await db_session.delete(edited)
+    await db_session.commit()
     reviewed = await client.post(endpoint, json=approval, headers=reviewer)
     assert reviewed.status_code == 200, reviewed.text
 
@@ -100,9 +129,12 @@ async def test_lifecycle_reaches_active_with_version(client, auth_headers, login
     assert activated.json()["state"] == "ACTIVE"
     assert activated.json()["active_version_id"] == version_id
 
+    decay = await client.post(f"/api/v1/strategies/{strategy_id}/decay-check",
+                              headers=auth_headers, json={"expected_version_id": version_id})
+    assert decay.status_code == 200 and decay.json()["status"] != "PENDING_EVIDENCE", decay.text
     versions = await client.get(f"/api/v1/strategies/{strategy_id}/versions", headers=auth_headers)
     assert versions.status_code == 200
-    assert versions.json()[0]["is_approved"] is True
+    assert next(v for v in versions.json() if v["id"] == version_id)["is_approved"] is True
 
 
 async def test_backtests_empty_when_none_exist(client, auth_headers):

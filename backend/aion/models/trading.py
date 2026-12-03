@@ -67,6 +67,9 @@ class StrategyVersion(UUIDPrimaryKey, CreatedAt, Base):
     strategy_id: Mapped[uuid.UUID] = mapped_column(
         ForeignKey("strategies.id", ondelete="CASCADE"), nullable=False, index=True
     )
+    research_candidate_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("strategy_candidates.id", ondelete="SET NULL")
+    )
     version: Mapped[int] = mapped_column(Integer, nullable=False)
     params: Mapped[dict[str, Any]] = mapped_column(nullable=False, default=dict)
     risk_assumptions: Mapped[dict[str, Any]] = mapped_column(nullable=False, default=dict)

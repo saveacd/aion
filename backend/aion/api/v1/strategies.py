@@ -20,7 +20,7 @@ from aion.api.deps import (
 )
 from aion.core.errors import AppError, ErrorCode
 from aion.models.base import utcnow
-from aion.models.research import StrategyApproval
+from aion.models.research import StrategyApproval, StrategyCandidate
 from aion.models.trading import STRATEGY_STATES, BacktestRun, RiskPolicy, Strategy, StrategyVersion
 from aion.schemas.common import AionModel, Money, ORMModel
 
@@ -89,6 +89,7 @@ class StrategyList(AionModel):
 
 
 class VersionCreate(AionModel):
+    research_candidate_id: uuid.UUID | None = None
     params: dict[str, Any] = Field(default_factory=dict)
     risk_assumptions: dict[str, Any] = Field(default_factory=dict)
     invalidation: str | None = Field(default=None, max_length=4000)
@@ -97,6 +98,7 @@ class VersionCreate(AionModel):
 
 
 class VersionOut(ORMModel):
+    research_candidate_id: uuid.UUID | None = None
     id: uuid.UUID
     strategy_id: uuid.UUID
     version: int
@@ -283,10 +285,22 @@ async def create_version(
     ).scalar_one_or_none()
     next_version = int(latest or 0) + 1
 
+    params = payload.params
+    if payload.research_candidate_id is not None:
+        candidate = await db.get(StrategyCandidate, payload.research_candidate_id)
+        if candidate is None or candidate.user_id != strategy.user_id:
+            raise AppError(ErrorCode.NOT_FOUND, "Research candidate not found for this strategy owner.")
+        spec = candidate.specification
+        if spec.get("symbol") not in strategy.symbols or spec.get("interval") != strategy.interval:
+            raise AppError(ErrorCode.CONFLICT, "Research instrument or timeframe differs from the strategy.")
+        if params and params != spec:
+            raise AppError(ErrorCode.CONFLICT, "Changed parameters require independent research evidence.")
+        params = spec
     version = StrategyVersion(
         strategy_id=strategy.id,
         version=next_version,
-        params=payload.params,
+        research_candidate_id=payload.research_candidate_id,
+        params=params,
         risk_assumptions=payload.risk_assumptions,
         invalidation=payload.invalidation,
         change_note=payload.change_note,
@@ -348,8 +362,8 @@ async def transition_state(
                 ).order_by(RiskPolicy.updated_at.desc()).limit(1))
                 if policy is None:
                     raise AppError(ErrorCode.CONFLICT, "An active user risk policy is required before approval.")
-                from aion.services.strategy_governance import validate_strategy_approval
-                risk_check = validate_strategy_approval(version.risk_assumptions or {}, policy)
+                from aion.services.strategy_governance import verify_version_approval
+                risk_check = await verify_version_approval(db, strategy, version, policy)
                 if not risk_check["passed"]:
                     raise AppError(
                         ErrorCode.CONFLICT,

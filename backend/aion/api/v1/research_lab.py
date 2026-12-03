@@ -174,6 +174,8 @@ async def open_paper_trade(session_id: uuid.UUID, body: PaperTradeCreate, reques
     ).with_for_update())
     if session is None:
         raise AppError(ErrorCode.NOT_FOUND, "PAPER session not found.")
+    if (session.metrics or {}).get("engine") == "AUTO_MARKET_PAPER_V1":
+        raise AppError(ErrorCode.CONFLICT, "Automatic PAPER observations use market-generated fills.")
     if session.status != "OBSERVING":
         raise AppError(ErrorCode.CONFLICT, "PAPER session is not accepting trades.")
     open_rows = (await db.execute(select(PaperTradeRecord).where(
@@ -207,6 +209,8 @@ async def close_paper_trade(
     request: Request, user: CurrentUser, db: DbSession,
 ):
     session = await _owned_session(session_id, user, db)
+    if (session.metrics or {}).get("engine") == "AUTO_MARKET_PAPER_V1":
+        raise AppError(ErrorCode.CONFLICT, "Automatic PAPER observations use market-generated fills.")
     trade = await db.scalar(select(PaperTradeRecord).where(
         PaperTradeRecord.id == trade_id, PaperTradeRecord.session_id == session_id,
         PaperTradeRecord.user_id == user.id,

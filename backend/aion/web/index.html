@@ -1100,7 +1100,7 @@ async function loadStrategies() {
           for (const version of versions.filter(v => !v.is_approved)) reviewRows.push({strategy, version});
         } catch (_) { /* inaccessible versions are not offered for approval */ }
       }
-      reviewMarkup = `<div class="card"><h2>独立策略审批</h2><div class="li-sub">仅展示其他用户的 SHADOW 策略版本；审批前仍由后端核验所有者风险政策和样本外/PAPER 证据。</div>${reviewRows.length ? reviewRows.map(({strategy, version}) => `<div class="list-item"><div class="li-top"><b>${esc(strategy.name)} · v${version.version}</b><span class="status">待独立审批</span></div><div class="li-sub">${esc(version.change_note || "无版本说明")} · ${esc(strategy.created_by || "未知所有者")}</div><button class="btn small primary" onclick="approveStrategyVersion('${strategy.id}','${version.id}')">审批该版本</button></div>`).join("") : '<div class="mutedbox">暂无可审批的其他用户策略版本</div>'}</div>`;
+      reviewMarkup = `<div class="card"><h2>独立策略审批</h2><div class="li-sub">仅展示其他用户的 SHADOW 策略版本；审批前仍由后端核验所有者风险政策和样本外/PAPER 证据。</div>${reviewRows.length ? reviewRows.map(({strategy, version}) => `<div class="list-item"><div class="li-top"><b>${esc(strategy.name)} · v${version.version}</b><span class="status">待独立审批</span></div><div class="li-sub">${esc(version.change_note || "无版本说明")} · ${esc(strategy.created_by || "未知所有者")} · ${version.research_candidate_id ? "研究候选 " + esc(version.research_candidate_id) : "尚未关联研究候选"}</div><button class="btn small primary" onclick="approveStrategyVersion('${strategy.id}','${version.id}')">审批该版本</button></div>`).join("") : '<div class="mutedbox">暂无可审批的其他用户策略版本</div>'}</div>`;
     }
     el.innerHTML = `
       ${reviewMarkup}

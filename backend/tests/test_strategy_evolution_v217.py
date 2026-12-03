@@ -222,7 +222,7 @@ def test_champion_challenger_and_decay_detector_logic() -> None:
 
 
 @pytest.mark.asyncio(loop_scope="session")
-async def test_decay_governance_rolls_back_to_prior_approved_version_or_suspends(client, auth_headers, login) -> None:
+async def test_decay_governance_rolls_back_to_prior_approved_version_or_suspends(client, auth_headers, login, observed_research_candidate) -> None:
     from conftest import _create_user
 
     await _create_user("reviewer_v217", "Aion-Reviewer-Passw0rd!", is_admin=True)
@@ -255,11 +255,12 @@ async def test_decay_governance_rolls_back_to_prior_approved_version_or_suspends
         "slippage_costs_included": True,
         "pbo": 0.22,
     }
+    candidate, _ = await observed_research_candidate("1h")
     v1 = (
         await client.post(
             f"/api/v1/strategies/{strat_id}/versions",
             headers=auth_headers,
-            json={"params": {"thr": 0.18}, "risk_assumptions": evidence},
+            json={"research_candidate_id": str(candidate.id), "risk_assumptions": evidence},
         )
     ).json()
     for state in ("BACKTEST", "PAPER", "SHADOW"):
@@ -303,7 +304,7 @@ async def test_decay_governance_rolls_back_to_prior_approved_version_or_suspends
         await client.post(
             f"/api/v1/strategies/{sid2}/versions",
             headers=auth_headers,
-            json={"params": {"thr": 0.18}, "risk_assumptions": evidence},
+            json={"research_candidate_id": str(candidate.id), "risk_assumptions": evidence},
         )
     ).json()
     ver_b = (

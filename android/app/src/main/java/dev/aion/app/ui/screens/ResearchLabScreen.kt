@@ -101,6 +101,7 @@ fun ResearchLabScreen(container: AppContainer) {
                                 "strategy_id" to JsonPrimitive(strategyId),
                                 "version_id" to (version["id"] ?: JsonPrimitive("")),
                                 "version" to (version["version"] ?: JsonPrimitive("?")),
+                                "research_candidate_id" to (version["research_candidate_id"] ?: JsonPrimitive("")),
                                 "change_note" to (version["change_note"] ?: JsonPrimitive("无版本说明")),
                             ))
                         }
@@ -413,6 +414,9 @@ fun ResearchLabScreen(container: AppContainer) {
             items(reviewQueue) { row ->
                 AionCard { Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text("${row["strategy_name"]?.toString()?.trim('"')} · v${row["version"]}", color = AionColors.Text)
+                    val researchId = (row["research_candidate_id"] as? JsonPrimitive)?.contentOrNull
+                    Text(if (researchId.isNullOrBlank()) "尚未关联研究候选" else "研究候选 $researchId", color = AionColors.Muted)
+
                     Text(row["change_note"]?.toString()?.trim('"') ?: "无版本说明", color = AionColors.Muted)
                     Button(onClick = { approvalTarget = row }) { Text("审核并审批") }
                 } }

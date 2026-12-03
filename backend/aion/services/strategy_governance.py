@@ -46,15 +46,15 @@ def validate_strategy_approval(assumptions: dict[str, Any], policy: Any) -> dict
     observation_days = number("paper_observation_days")
     paper_trades = number("paper_trade_count")
 
-    if leverage is not None and leverage > Decimal(policy.max_leverage):
+    if leverage is not None and not 1 <= leverage <= Decimal(policy.max_leverage):
         failures.append("LEVERAGE_EXCEEDS_USER_POLICY")
-    if notional is not None and notional > Decimal(policy.max_position_notional_usd):
+    if notional is not None and not 0 < notional <= Decimal(policy.max_position_notional_usd):
         failures.append("POSITION_NOTIONAL_EXCEEDS_USER_POLICY")
-    if max_dd is not None and max_dd > Decimal(policy.max_drawdown_pct):
+    if max_dd is not None and not 0 <= max_dd <= Decimal(policy.max_drawdown_pct):
         failures.append("STRATEGY_DRAWDOWN_EXCEEDS_USER_POLICY")
     if stop_loss is not None and (stop_loss <= 0 or stop_loss > Decimal(policy.max_drawdown_pct)):
         failures.append("STOP_LOSS_OUTSIDE_USER_POLICY")
-    if paper_dd is not None and paper_dd > Decimal(policy.max_drawdown_pct):
+    if paper_dd is not None and not 0 <= paper_dd <= Decimal(policy.max_drawdown_pct):
         failures.append("PAPER_DRAWDOWN_EXCEEDS_USER_POLICY")
     if observation_days is not None and observation_days < 14:
         failures.append("PAPER_OBSERVATION_TOO_SHORT")
@@ -100,6 +100,91 @@ def validate_strategy_approval(assumptions: dict[str, Any], policy: Any) -> dict
     }
 
 
+async def verify_version_approval(db: AsyncSession, strategy, version, policy) -> dict[str, Any]:
+    """Resolve the exact candidate, OOS run and automated forward observations."""
+    from sqlalchemy import String, cast, func
+
+    from aion.models.account import AuditLog
+    from aion.models.base import utcnow
+    from aion.models.research import (
+        FactorResearchTask,
+        PaperStrategySession,
+        PaperTradeRecord,
+        StrategyBacktest,
+        StrategyCandidate,
+    )
+
+    def unavailable(code: str) -> dict[str, Any]:
+        return {"passed": False, "failures": [code]}
+
+    if version.research_candidate_id is None:
+        return unavailable("VERSION_RESEARCH_EVIDENCE_MISSING")
+    candidate = await db.get(StrategyCandidate, version.research_candidate_id)
+    if candidate is None or candidate.user_id != strategy.user_id or candidate.specification != version.params:
+        return unavailable("VERSION_RESEARCH_EVIDENCE_MISMATCH")
+    spec = candidate.specification
+    task = await db.get(FactorResearchTask, candidate.source_research_task_id) if candidate.source_research_task_id else None
+    if (task is None or task.status != "SUCCEEDED" or task.user_id != strategy.user_id or task.symbol != spec.get("symbol")
+            or task.interval != spec.get("interval") or task.symbol not in strategy.symbols or task.interval != strategy.interval):
+        return unavailable("RESEARCH_TASK_MISMATCH")
+
+    oos = await db.scalar(select(StrategyBacktest).where(
+        StrategyBacktest.user_id == strategy.user_id, StrategyBacktest.candidate_id == candidate.id,
+        StrategyBacktest.sample == "out_of_sample", StrategyBacktest.status == "COMPLETED",
+        StrategyBacktest.symbol == task.symbol, StrategyBacktest.interval == task.interval,
+    ).order_by(StrategyBacktest.finished_at.desc(), StrategyBacktest.id.desc()).limit(1))
+    report = (candidate.evaluation or {}).get("backtest") or {}
+    overfitting = report.get("overfitting") or {}
+    if overfitting.get("passed") is not True:
+        return unavailable("OVERFITTING_GATE_NOT_PASSED")
+    if oos is None or not oos.metrics or oos.metrics != report.get("out_of_sample") or oos.assumptions != report.get("assumptions"):
+        return unavailable("OOS_LEDGER_MISSING_OR_MISMATCHED")
+
+    session = await db.scalar(select(PaperStrategySession).where(
+        PaperStrategySession.user_id == strategy.user_id, PaperStrategySession.candidate_id == candidate.id,
+        PaperStrategySession.metrics["engine"].astext == "AUTO_MARKET_PAPER_V1",
+    ).order_by(PaperStrategySession.created_at.desc(), PaperStrategySession.id.desc()).limit(1).with_for_update())
+    if session is None or session.status == "STOPPED":
+        return unavailable("FORWARD_PAPER_SESSION_UNAVAILABLE")
+    manual = await db.scalar(select(AuditLog.id).join(
+        PaperTradeRecord, cast(PaperTradeRecord.id, String) == AuditLog.target
+    ).where(PaperTradeRecord.session_id == session.id, AuditLog.action.in_(("paper_trade.opened", "paper_trade.closed"))).limit(1))
+    if manual:
+        return unavailable("MANUALLY_EDITED_PAPER_SESSION")
+    count, pnl, first, last = (await db.execute(select(
+        func.count(), func.sum(PaperTradeRecord.pnl), func.min(PaperTradeRecord.opened_at), func.max(PaperTradeRecord.closed_at),
+    ).where(PaperTradeRecord.session_id == session.id, PaperTradeRecord.user_id == strategy.user_id,
+            PaperTradeRecord.status == "CLOSED", PaperTradeRecord.pnl.is_not(None),
+            PaperTradeRecord.opened_at >= session.created_at,
+            PaperTradeRecord.closed_at >= PaperTradeRecord.opened_at, PaperTradeRecord.closed_at <= utcnow()))).one()
+
+    assumptions = oos.assumptions
+    try:
+        slip = Decimal(str(assumptions.get("slippage_bps")))
+        fee = Decimal(str(assumptions.get("fee_bps")))
+        costs = fee.is_finite() and slip.is_finite() and fee > 0 and slip > 0
+    except InvalidOperation:
+        costs = False
+    metrics = dict(version.risk_assumptions or {})
+    metrics.update(
+        stop_loss_pct=assumptions.get("stop_loss_pct"),
+        oos_passed=(report.get("evaluation") or {}).get("passed") is True,
+        paper_pnl_positive=pnl is not None and pnl > 0, paper_trade_count=count,
+        paper_observation_days=(last - first).total_seconds() / 86400 if first and last else 0,
+        paper_max_drawdown_pct=session.metrics.get("max_drawdown_pct"),
+        funding_costs_included=assumptions.get("funding_history_complete") is True,
+        slippage_costs_included=costs, pbo=overfitting.get("pbo"),
+    )
+    if metrics["pbo"] is None:
+        return unavailable("PBO_LEDGER_MISSING")
+    check = validate_strategy_approval(metrics, policy)
+    check["evidence_refs"] = {
+        "version_id": str(version.id), "candidate_id": str(candidate.id), "research_task_id": str(task.id),
+        "oos_run_id": str(oos.id), "paper_session_id": str(session.id),
+    }
+    return check
+
+
 def _metrics_fingerprint(live_metrics: Mapping[str, Any]) -> str:
     canonical = json.dumps(dict(sorted((str(k), v) for k, v in live_metrics.items())), sort_keys=True, default=str)
     return hashlib.sha256(canonical.encode()).hexdigest()[:24]
@@ -113,8 +198,10 @@ async def collect_strategy_ledger_metrics(
     mode: str = "PAPER",
 ) -> dict[str, Any] | None:
     """Compute rolling decay metrics from persisted ledger outcomes (A03)."""
+    from sqlalchemy import String, cast, or_
+
     from aion.models.autopilot import TradeOutcome
-    from aion.models.research import PaperStrategySession, PaperTradeRecord
+    from aion.models.research import PaperStrategySession, PaperTradeRecord, StrategyApproval
     from aion.models.trading import Strategy
 
     strategy = await db.get(Strategy, strategy_id)
@@ -123,9 +210,14 @@ async def collect_strategy_ledger_metrics(
 
     # Explicit version links are authoritative. Candidate names can change and
     # multiple candidates can share a name within one account.
+    reviewed_sessions = select(StrategyApproval.risk_check["evidence_refs"]["paper_session_id"].astext).where(
+        StrategyApproval.strategy_version_id == strategy.active_version_id,
+        StrategyApproval.user_id == user_id, StrategyApproval.decision == "APPROVED",
+    )
     sessions = (await db.scalars(select(PaperStrategySession).where(
         PaperStrategySession.user_id == user_id,
-        PaperStrategySession.strategy_version_id == strategy.active_version_id,
+        or_(PaperStrategySession.strategy_version_id == strategy.active_version_id,
+            cast(PaperStrategySession.id, String).in_(reviewed_sessions)),
     ))).all() if mode == "PAPER" else []
     max_dd_pct = None
     for session in sessions:

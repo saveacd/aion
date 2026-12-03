@@ -144,3 +144,39 @@ def login(client):
 @pytest.fixture
 async def auth_headers(admin_user, login):
     return await login()
+
+
+@pytest.fixture
+def observed_research_candidate(db_session, admin_user):
+    """Populate isolated OOS and forward PAPER ledgers for approval tests."""
+    from aion.models.research import FactorResearchTask, PaperStrategySession, PaperTradeRecord, StrategyBacktest, StrategyCandidate
+
+    async def create(interval="15m"):
+        start = dt.datetime.now(dt.UTC) - dt.timedelta(days=18)
+        task = FactorResearchTask(user_id=admin_user.id, symbol="BTCUSDT", interval=interval, horizon_bars=8,
+                                  status="SUCCEEDED", idempotency_key="approval-evidence")
+        db_session.add(task)
+        await db_session.flush()
+        metrics = {"total_return": 0.1}
+        costs = {"fee_bps": "4", "slippage_bps": "2", "funding_history_complete": True, "stop_loss_pct": "2"}
+        candidate = StrategyCandidate(user_id=admin_user.id, name="observed candidate", source_research_task_id=task.id,
+            specification={"symbol": task.symbol, "interval": interval, "strategy_kind": "trend_confirmation"},
+            evaluation={"backtest": {"out_of_sample": metrics, "assumptions": costs, "evaluation": {"passed": True},
+                                     "overfitting": {"pbo": 0.2, "passed": True}}})
+        db_session.add(candidate)
+        await db_session.flush()
+        session = PaperStrategySession(user_id=admin_user.id, candidate_id=candidate.id, name="auto", created_at=start,
+            initial_cash=1000, current_cash=1030, metrics={"engine": "AUTO_MARKET_PAPER_V1", "max_drawdown_pct": 3})
+        db_session.add_all([session, StrategyBacktest(user_id=admin_user.id, candidate_id=candidate.id,
+            symbol=task.symbol, interval=interval, sample="out_of_sample", status="COMPLETED", finished_at=start,
+            metrics=metrics, assumptions=costs)])
+        await db_session.flush()
+        for idx in range(30):
+            opened = start + dt.timedelta(hours=idx * 13)
+            db_session.add(PaperTradeRecord(user_id=admin_user.id, session_id=session.id, symbol=task.symbol, side="LONG",
+                quantity=1, entry_price=100, exit_price=102, fees=1, pnl=1, status="CLOSED",
+                opened_at=opened, closed_at=opened+dt.timedelta(minutes=15)))
+        await db_session.commit()
+        return candidate, session
+
+    return create
