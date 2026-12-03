@@ -188,3 +188,55 @@ async def test_live_plan_prevents_two_strategies_claiming_same_netted_symbol(cli
     assert (await engine.submit(*first, RULES)).status == "ACKNOWLEDGED"
     rejected = await engine.submit(*second, RULES)
     assert rejected.error_code == "STRATEGY_BUDGET_NETTED_SYMBOL_IN_USE"
+
+
+@pytest.mark.parametrize("mode", ["PAPER", "TESTNET", "MAINNET"])
+@pytest.mark.parametrize("change,expected", [
+    ("rollover", "STRATEGY_VERSION_CHANGED"),
+    ("suspend", "STRATEGY_UNAVAILABLE"),
+    ("unchanged", None),
+])
+async def test_agent_entry_uses_strategy_observed_at_decision(db_session, admin_user, mode, change, expected):
+    from sqlalchemy import select
+
+    from aion.execution.paper import PaperBroker
+    from aion.models import MarketSnapshot
+    from aion.models.trading import Strategy, StrategyVersion
+
+    strategy = Strategy(name="entry recheck", user_id=admin_user.id, state="ACTIVE", symbols=["BTCUSDT"])
+    db_session.add(strategy)
+    await db_session.flush()
+    first, second = [StrategyVersion(strategy_id=strategy.id, version=n, is_approved=True) for n in (1, 2)]
+    db_session.add_all([first, second])
+    await db_session.flush()
+    strategy.active_version_id = first.id
+    intent, decision = await _approved(db_session, admin_user.id, strategy.id, mode=mode)
+    intent.intent_key = f"auto-{intent.id}"
+    intent.strategy_version_id = first.id
+    db_session.add(MarketSnapshot(symbol="BTCUSDT", last_price=D(10000), mark_price=D(10000)))
+    await db_session.commit()
+
+    if change == "rollover":
+        strategy.active_version_id = second.id
+    if change == "suspend":
+        strategy.state = "SUSPENDED"
+    await db_session.commit()
+
+    if mode == "PAPER":
+        broker = PaperBroker(get_sessionmaker())
+        order = await broker.submit_entry(db_session, intent, decision)
+        await db_session.commit()
+        if expected:
+            assert order is None and intent.rejection_code == expected
+        else:
+            assert order.status == "FILLED"
+    else:
+        exchange = FakeBroker()
+        order = await ExecutionEngine(exchange, get_sessionmaker()).submit(intent, decision, RULES)
+        if expected:
+            assert order.status == "REJECTED" and order.error_code == expected
+            assert exchange.new_order_calls == 0
+        else:
+            assert order.status == "ACKNOWLEDGED" and exchange.new_order_calls == 1
+    if expected:
+        assert not await db_session.scalar(select(Order.id).where(Order.intent_id == intent.id, Order.status == "FILLED"))

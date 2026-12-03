@@ -182,13 +182,13 @@ class PaperBroker:
         else:
             quantity = D(intent.notional_usd) / fill_price
         notional = quantity * fill_price
-        from aion.services.strategy_budgets import entry_budget_rejection
+        from aion.services.strategy_budgets import entry_strategy_rejection
 
-        budget_rejection = await entry_budget_rejection(db, intent, notional)
-        if budget_rejection is not None:
+        strategy_rejection = await entry_strategy_rejection(db, intent, notional)
+        if strategy_rejection is not None:
             intent.status = "REJECTED"
-            intent.rejection_code = budget_rejection
-            intent.rejection_detail = {"reason_codes": [budget_rejection]}
+            intent.rejection_code = strategy_rejection
+            intent.rejection_detail = {"reason_codes": [strategy_rejection]}
             return None
         commission = self._fee(notional)
         now = utcnow()

@@ -13,7 +13,7 @@ from aion.exchange.venue import allocation_key, lock_strategy_budget_ledger, rea
 from aion.execution.engine import pending_amendment_events
 from aion.execution.state import TERMINAL_STATES
 from aion.models.autopilot import LivePosition, PaperPosition, TradeOutcome
-from aion.models.trading import Order, OrderEvent, RiskDecision, TradeIntent
+from aion.models.trading import Order, OrderEvent, RiskDecision, Strategy, StrategyVersion, TradeIntent
 
 D = Decimal
 ZERO = D("0")
@@ -206,6 +206,33 @@ async def _live_symbol_assigned_to_another_strategy(db: AsyncSession, intent: Tr
         ).exists()
     )
     return bool(await db.scalar(select(held | pending)))
+
+
+async def entry_strategy_rejection(
+    db: AsyncSession, intent: TradeIntent, proposed: Decimal, *, replacing_order_id: uuid.UUID | None = None,
+) -> str | None:
+    """Serialize an agent's new exposure against strategy transitions and allocation changes."""
+    strategy_id = getattr(intent, "strategy_id", None)
+    pinned = getattr(intent, "strategy_version_id", None)
+    agent_selected = getattr(intent, "run_id", None) is not None or str(getattr(intent, "intent_key", "")).startswith("auto-")
+    if strategy_id is not None and (agent_selected or pinned is not None):
+        row = (await db.execute(
+            select(Strategy.user_id, Strategy.state, Strategy.active_version_id)
+            .where(Strategy.id == strategy_id).with_for_update(read=True)
+        )).one_or_none()
+        if row is None or row.user_id not in (None, intent.user_id) or row.state in {"RETIRED", "SUSPENDED"}:
+            return "STRATEGY_UNAVAILABLE"
+        if row.active_version_id != pinned:
+            return "STRATEGY_VERSION_CHANGED"
+        if intent.mode != "PAPER":
+            if row.user_id != intent.user_id or row.state != "ACTIVE" or pinned is None:
+                return "STRATEGY_NOT_APPROVED"
+            approved = await db.scalar(select(StrategyVersion.is_approved).where(
+                StrategyVersion.id == pinned, StrategyVersion.strategy_id == strategy_id,
+            ))
+            if not approved:
+                return "STRATEGY_NOT_APPROVED"
+    return await entry_budget_rejection(db, intent, proposed, replacing_order_id=replacing_order_id)
 
 
 async def entry_budget_rejection(

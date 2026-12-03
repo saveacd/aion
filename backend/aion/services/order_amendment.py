@@ -106,7 +106,7 @@ async def _check_preflight(
     )
     if not risk.approved:
         return [str(code) for code in risk.reason_codes]
-    from aion.services.strategy_budgets import entry_budget_rejection
+    from aion.services.strategy_budgets import entry_strategy_rejection
 
     # Only an increase needs fresh capacity. The unresolved request is
     # committed under the same plan lock before it is sent to the exchange.
@@ -114,10 +114,10 @@ async def _check_preflight(
     old_remaining = order.quantity - ack.executed_qty
     if remaining * payload.price <= old_remaining * order.price:
         return []
-    budget_rejection = await entry_budget_rejection(
+    strategy_rejection = await entry_strategy_rejection(
         db, original, remaining * payload.price, replacing_order_id=order.id,
     )
-    return [budget_rejection] if budget_rejection else []
+    return [strategy_rejection] if strategy_rejection else []
 
 
 async def amend_order(

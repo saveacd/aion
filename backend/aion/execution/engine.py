@@ -195,15 +195,17 @@ class ExecutionEngine:
 
             reference = order.price or _as_optional_decimal(getattr(intent, "entry_price", None))
             if order.purpose == "ENTRY":
-                from aion.services.strategy_budgets import entry_budget_rejection
+                from aion.services.strategy_budgets import entry_strategy_rejection
 
-                budget_rejection = await entry_budget_rejection(
+                strategy_rejection = await entry_strategy_rejection(
                     session, intent, order.quantity * (reference or D0), replacing_order_id=order.id,
                 )
-                if budget_rejection is not None:
-                    order.error_code = budget_rejection
+                if strategy_rejection is not None:
+                    order.error_code = strategy_rejection
                     await self._transition(
-                        session, order, OrderState.REJECTED, "BUDGET_REJECTED", {"reason": budget_rejection},
+                        session, order, OrderState.REJECTED,
+                        "BUDGET_REJECTED" if strategy_rejection.startswith("STRATEGY_BUDGET_") else "STRATEGY_REJECTED",
+                        {"reason": strategy_rejection},
                     )
                     await session.commit()
                     return order
