@@ -436,6 +436,7 @@ fun ResearchLabScreen(container: AppContainer) {
             AionCard { Column {
                 Text("${row["session_name"]?.toString()?.trim('"') ?: "PAPER"} · ${row["symbol"] ?: "—"} · ${row["side"] ?: "—"}", color = AionColors.Text)
                 Text("数量 ${row["quantity"] ?: "—"} · 入场 ${row["entry_price"] ?: "—"}", color = AionColors.Muted)
+                Text("资金费净支出 ${(row["funding_paid"] as? JsonPrimitive)?.contentOrNull ?: "—"}", color = AionColors.Muted)
                 Text("${row["status"] ?: "—"} · PnL ${row["pnl"] ?: "未结算"}", color = AionColors.Primary)
             } }
         }

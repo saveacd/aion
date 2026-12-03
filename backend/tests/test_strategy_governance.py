@@ -45,6 +45,7 @@ def test_missing_evidence_fails_closed():
 
 def test_approval_requires_an_independent_administrator_reviewer():
     from uuid import uuid4
+
     from aion.services.strategy_governance import is_independent_reviewer
 
     owner, reviewer, second_reviewer = uuid4(), uuid4(), uuid4()

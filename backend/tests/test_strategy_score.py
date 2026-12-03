@@ -1,4 +1,4 @@
-from aion.quant.strategy_score import StrategyGate, compare_strategies, evaluate_strategy
+from aion.quant.strategy_score import compare_strategies, evaluate_strategy
 
 
 def metrics(n: int, **overrides):

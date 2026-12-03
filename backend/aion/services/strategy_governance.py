@@ -158,6 +158,9 @@ async def verify_version_approval(db: AsyncSession, strategy, version, policy) -
             PaperTradeRecord.opened_at >= session.created_at,
             PaperTradeRecord.closed_at >= PaperTradeRecord.opened_at, PaperTradeRecord.closed_at <= utcnow()))).one()
 
+    from aion.services.paper_funding import forward_funding_verified
+
+    forward_funding = bool(first and last and await forward_funding_verified(db, session.id, task.symbol, first, last))
     assumptions = oos.assumptions
     try:
         slip = Decimal(str(assumptions.get("slippage_bps")))
@@ -172,7 +175,7 @@ async def verify_version_approval(db: AsyncSession, strategy, version, policy) -
         paper_pnl_positive=pnl is not None and pnl > 0, paper_trade_count=count,
         paper_observation_days=(last - first).total_seconds() / 86400 if first and last else 0,
         paper_max_drawdown_pct=session.metrics.get("max_drawdown_pct"),
-        funding_costs_included=assumptions.get("funding_history_complete") is True,
+        funding_costs_included=assumptions.get("funding_history_complete") is True and forward_funding,
         slippage_costs_included=costs, pbo=overfitting.get("pbo"),
     )
     if metrics["pbo"] is None:

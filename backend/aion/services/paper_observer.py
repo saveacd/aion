@@ -7,10 +7,11 @@ or submits exchange orders.
 from __future__ import annotations
 
 import datetime as dt
+import uuid
 from collections.abc import Sequence
-from decimal import Decimal
+from decimal import ROUND_HALF_UP, Decimal
 
-from sqlalchemy import select
+from sqlalchemy import and_, insert, or_, select
 from sqlalchemy.ext.asyncio import async_sessionmaker
 
 D = Decimal
@@ -130,21 +131,36 @@ async def process_paper_sessions(session_factory: async_sessionmaker) -> int:
     """Advance up to 100 opted-in auto-PAPER sessions by newly closed candles."""
     from aion.models.factors import FactorRecord
     from aion.models.market import MarketCandle
-    from aion.models.research import PaperStrategySession, PaperTradeRecord, StrategyCandidate
+    from aion.models.research import (
+        PaperFundingCharge,
+        PaperStrategySession,
+        PaperTradeRecord,
+        StrategyCandidate,
+    )
     from aion.quant.strategy_research import as_backtest_candles, build_frozen_signal_series
     from aion.services.factor_service import load_factor_signal_candles
+    from aion.services.paper_funding import load_bar_settlements, settle_late_publications
 
     advanced = 0
+    now = dt.datetime.now(dt.UTC)
+    poll = PaperStrategySession.metrics["last_observer_poll"].astext
     async with session_factory() as db:
         sessions = (await db.execute(
-            select(PaperStrategySession).where(PaperStrategySession.status == "OBSERVING")
-            .order_by(PaperStrategySession.created_at.asc())
+            select(PaperStrategySession).where(
+                or_(PaperStrategySession.status == "OBSERVING", and_(
+                    PaperStrategySession.status == "STOPPED",
+                    PaperStrategySession.metrics["last_processed_candle"].astext.is_not(None),
+                    or_(poll.is_(None), poll < (now - dt.timedelta(hours=8)).isoformat()),
+                )), PaperStrategySession.candidate_id.is_not(None),
+                PaperStrategySession.metrics["engine"].astext == "AUTO_MARKET_PAPER_V1",
+            ).order_by(PaperStrategySession.metrics["last_observer_poll"].astext.asc().nulls_first(),
+                       PaperStrategySession.created_at, PaperStrategySession.id)
             .with_for_update(skip_locked=True).limit(100)
         )).scalars().all()
         for session in sessions:
             metrics = dict(session.metrics or {})
-            if metrics.get("engine") != "AUTO_MARKET_PAPER_V1" or not session.candidate_id:
-                continue
+            metrics["last_observer_poll"] = now.isoformat()
+            session.metrics = dict(metrics)
             candidate = await db.scalar(select(StrategyCandidate).where(
                 StrategyCandidate.id == session.candidate_id,
                 StrategyCandidate.user_id == session.user_id,
@@ -157,6 +173,25 @@ async def process_paper_sessions(session_factory: async_sessionmaker) -> int:
             spec = dict(candidate.specification or {})
             symbol, interval = spec.get("symbol"), spec.get("interval")
             if not symbol or not interval:
+                continue
+            last_raw = metrics.get("last_processed_candle")
+            last_time = dt.datetime.fromisoformat(last_raw) if last_raw else None
+            late_closed = late_total = D("0")
+            if last_time is not None:
+                late_closed, late_total = await settle_late_publications(db, session.id, interval, last_time)
+            if late_total or late_closed:
+                # Apply only newly inserted receipts, also to already closed sessions.
+                old_cash = D(session.current_cash)
+                session.current_cash = old_cash - late_closed
+                equity = D(str(metrics.get("equity", old_cash))) - late_total
+                peak = max(D(str(metrics.get("peak_equity", session.initial_cash))), equity)
+                dd = max(D(str(metrics.get("max_drawdown_pct", 0))), (peak-equity)/peak*100) if peak > 0 else D("0")
+                metrics.update(funding_paid=str(D(str(metrics.get("funding_paid", 0))) + late_total),
+                               realized_pnl=str(D(str(metrics.get("realized_pnl", 0))) - late_closed),
+                               unrealized_pnl=str(equity-D(session.current_cash)), equity=str(equity),
+                               peak_equity=str(peak), max_drawdown_pct=str(dd))
+                session.metrics = dict(metrics)
+            if session.status == "STOPPED":
                 continue
             candles_rows = (await db.execute(
                 select(MarketCandle).where(
@@ -207,8 +242,10 @@ async def process_paper_sessions(session_factory: async_sessionmaker) -> int:
             target_pct = (
                 D(str(params["take_profit_pct"])) if params.get("take_profit_pct") is not None else default_target
             )
-            last_raw = metrics.get("last_processed_candle")
-            last_time = dt.datetime.fromisoformat(last_raw) if last_raw else None
+            new_candles = [c for c in candles if is_new_observation_candle(c.open_time, last_time, session_created_at)]
+            settlements = await load_bar_settlements(db, symbol, new_candles)
+            funding_rows = []
+            funding_total = D(str(metrics.get("funding_paid", 0)))
             open_trade = await db.scalar(select(PaperTradeRecord).where(
                 PaperTradeRecord.session_id == session.id,
                 PaperTradeRecord.user_id == session.user_id,
@@ -266,7 +303,7 @@ async def process_paper_sessions(session_factory: async_sessionmaker) -> int:
                         direction = D("1") if long_side else D("-1")
                         gross = (fill - entry) * D(open_trade.quantity) * direction
                         total_fees = D(open_trade.fees) + exit_fee
-                        pnl = gross - total_fees
+                        pnl = gross - total_fees - D(open_trade.funding_paid)
                         open_trade.exit_price = fill
                         open_trade.fees = total_fees
                         open_trade.pnl = pnl
@@ -288,6 +325,7 @@ async def process_paper_sessions(session_factory: async_sessionmaker) -> int:
                         if quantity > 0:
                             entry_fee = fill * quantity * FEE_BPS / D("10000")
                             open_trade = PaperTradeRecord(
+                                id=uuid.uuid4(), funding_paid=D("0"),
                                 user_id=session.user_id, session_id=session.id, symbol=symbol,
                                 side=side, quantity=quantity, entry_price=fill,
                                 fees=entry_fee, status="OPEN", opened_at=candle.open_time,
@@ -296,7 +334,15 @@ async def process_paper_sessions(session_factory: async_sessionmaker) -> int:
                 unrealized = D("0")
                 if open_trade is not None:
                     direction = D("1") if open_trade.side == "LONG" else D("-1")
-                    unrealized = (candle.close - D(open_trade.entry_price)) * D(open_trade.quantity) * direction - D(open_trade.fees)
+                    for settled_at, rate in settlements.get(candle.open_time, ()):
+                        qty = D(open_trade.quantity).quantize(D("0.00000001"), rounding=ROUND_HALF_UP)
+                        charge = (candle.close * qty * rate * direction).quantize(D("1e-12"), rounding=ROUND_HALF_UP)
+                        funding_rows.append(dict(trade_id=open_trade.id, settled_at=settled_at, rate=rate,
+                                                 reference_price=candle.close, amount=charge))
+                        open_trade.funding_paid = D(open_trade.funding_paid) + charge
+                        funding_total += charge
+                    unrealized = ((candle.close - D(open_trade.entry_price)) * D(open_trade.quantity) * direction
+                                  - D(open_trade.fees) - D(open_trade.funding_paid))
                 equity = current_cash + unrealized
                 peak_equity = max(peak_equity, equity)
                 drawdown = ((peak_equity - equity) / peak_equity * 100) if peak_equity > 0 else D("0")
@@ -306,7 +352,7 @@ async def process_paper_sessions(session_factory: async_sessionmaker) -> int:
                     "realized_pnl": str(realized_pnl), "trades": trade_count,
                     "unrealized_pnl": str(unrealized), "equity": str(equity),
                     "peak_equity": str(peak_equity), "max_drawdown_pct": str(max_drawdown),
-                    "last_processed_candle": last_time.isoformat(),
+                    "last_processed_candle": last_time.isoformat(), "funding_paid": str(funding_total),
                     "last_price": str(candle.close), "execution_mode": "PAPER",
                     "max_leverage": "1x", "engine": "AUTO_MARKET_PAPER_V1",
                 })
@@ -324,7 +370,7 @@ async def process_paper_sessions(session_factory: async_sessionmaker) -> int:
                         direction = D("1") if long_side else D("-1")
                         gross = (fill - D(open_trade.entry_price)) * D(open_trade.quantity) * direction
                         total_fees = D(open_trade.fees) + exit_fee
-                        pnl = gross - total_fees
+                        pnl = gross - total_fees - D(open_trade.funding_paid)
                         open_trade.exit_price = fill
                         open_trade.fees = total_fees
                         open_trade.pnl = pnl
@@ -341,6 +387,9 @@ async def process_paper_sessions(session_factory: async_sessionmaker) -> int:
                         metrics["peak_equity"] = str(peak_equity)
                         metrics["max_drawdown_pct"] = str(max_drawdown)
                     break
+            if funding_rows:
+                await db.flush()
+                await db.execute(insert(PaperFundingCharge), funding_rows)
             session.current_cash = current_cash
             session.metrics = metrics
             advanced += 1

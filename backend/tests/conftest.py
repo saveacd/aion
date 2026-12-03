@@ -153,6 +153,13 @@ def observed_research_candidate(db_session, admin_user):
 
     async def create(interval="15m"):
         start = dt.datetime.now(dt.UTC) - dt.timedelta(days=18)
+        from aion.models.market import MarketFundingSettlement
+
+        # The short observation trades open on whole hours. The exchange
+        # publishes at the half hour, outside each 15-minute holding period.
+        start = start.replace(minute=0, second=0, microsecond=0)
+        for hours in range(-8, 408, 8):
+            db_session.add(MarketFundingSettlement(symbol="BTCUSDT", settled_at=start + dt.timedelta(hours=hours, minutes=30), rate="0.0001"))
         task = FactorResearchTask(user_id=admin_user.id, symbol="BTCUSDT", interval=interval, horizon_bars=8,
                                   status="SUCCEEDED", idempotency_key="approval-evidence")
         db_session.add(task)

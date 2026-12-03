@@ -104,10 +104,20 @@ class PaperTradeRecord(OwnedMixin, UUIDPrimaryKey, CreatedAt, Base):
     entry_price: Mapped[object] = mapped_column(Numeric(24, 8), nullable=False)
     exit_price: Mapped[object | None] = mapped_column(Numeric(24, 8))
     fees: Mapped[object] = mapped_column(Numeric(24, 8), nullable=False, default=0)
+    funding_paid: Mapped[object] = mapped_column(Numeric(38, 12), nullable=False, default=0, server_default="0")
     pnl: Mapped[object | None] = mapped_column(Numeric(24, 8))
     status: Mapped[str] = mapped_column(String(12), nullable=False, default="OPEN")
     opened_at: Mapped[object] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
     closed_at: Mapped[object | None] = mapped_column(DateTime(timezone=True))
+
+
+class PaperFundingCharge(Base):
+    __tablename__ = "paper_funding_charges"
+    trade_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("paper_trade_records.id", ondelete="CASCADE"), primary_key=True)
+    settled_at: Mapped[object] = mapped_column(DateTime(timezone=True), primary_key=True)
+    rate: Mapped[object] = mapped_column(Numeric(38, 12), nullable=False)
+    reference_price: Mapped[object] = mapped_column(Numeric(38, 12), nullable=False)
+    amount: Mapped[object] = mapped_column(Numeric(38, 12), nullable=False)
 
 
 class StrategyApproval(OwnedMixin, UUIDPrimaryKey, CreatedAt, Base):

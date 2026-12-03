@@ -77,6 +77,7 @@ class PaperTradeOut(ORMModel):
     entry_price: Decimal
     exit_price: Decimal | None
     fees: Decimal
+    funding_paid: Decimal
     pnl: Decimal | None
     status: str
     opened_at: dt.datetime
@@ -144,20 +145,20 @@ async def create_paper_session(body: PaperSessionCreate, request: Request, user:
     return PaperSessionOut.model_validate(row)
 
 
-async def _owned_session(session_id: uuid.UUID, user: CurrentUser, db):
+async def _owned_session(session_id: uuid.UUID, user: CurrentUser, db, *, accepting_trades: bool = True):
     row = await db.scalar(select(PaperStrategySession).where(
         PaperStrategySession.id == session_id, PaperStrategySession.user_id == user.id
     ))
     if row is None:
         raise AppError(ErrorCode.NOT_FOUND, "PAPER session not found.")
-    if row.status != "OBSERVING":
+    if accepting_trades and row.status != "OBSERVING":
         raise AppError(ErrorCode.CONFLICT, "PAPER session is not accepting trades.")
     return row
 
 
 @router.get("/paper/sessions/{session_id}/trades", response_model=list[PaperTradeOut])
 async def list_paper_trades(session_id: uuid.UUID, user: CurrentUser, db: DbSession):
-    await _owned_session(session_id, user, db)
+    await _owned_session(session_id, user, db, accepting_trades=False)
     rows = (await db.execute(
         select(PaperTradeRecord).where(
             PaperTradeRecord.session_id == session_id, PaperTradeRecord.user_id == user.id

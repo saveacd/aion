@@ -120,6 +120,17 @@ async def test_lifecycle_reaches_active_with_version(client, auth_headers, login
     assert contaminated.status_code == 409
     assert "MANUALLY_EDITED_PAPER_SESSION" in contaminated.json()["error"]["details"]["failures"]
     await db_session.delete(edited)
+    from datetime import timedelta
+
+    from aion.models.market import MarketFundingSettlement
+
+    unpublished_charge = MarketFundingSettlement(symbol=trade.symbol, settled_at=trade.opened_at + timedelta(seconds=1), rate="0.001")
+    db_session.add(unpublished_charge)
+    await db_session.commit()
+    missing_cost = await client.post(endpoint, json=approval, headers=reviewer)
+    assert missing_cost.status_code == 409
+    assert "REQUIRED_EVIDENCE_NOT_CONFIRMED_FUNDING_COSTS_INCLUDED" in missing_cost.json()["error"]["details"]["failures"]
+    await db_session.delete(unpublished_charge)
     await db_session.commit()
     reviewed = await client.post(endpoint, json=approval, headers=reviewer)
     assert reviewed.status_code == 200, reviewed.text
